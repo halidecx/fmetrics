@@ -49,6 +49,7 @@ class ZigBuildExt(build_ext):
             subprocess.run(["ranlib", archive], check=True)
         for extension in self.extensions:
             extension.extra_objects = [str(archive)]
+            extension.depends = [str(archive)]
         super().build_extensions()
 
 

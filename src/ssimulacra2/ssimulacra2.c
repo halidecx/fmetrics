@@ -53,7 +53,7 @@ typedef struct Plane {
     void *ring_h, *raw[2]; double sum[6];
 } Plane;
 typedef struct Scale {
-    int w, h, y, my, level; bool row_fp16; float y_shift, *error;
+    int w, h, y, my, level; bool row_fp16, signed_rgb; float y_shift, *error;
     void *row, *pair; Plane plane[3]; struct Scale *next;
 } Scale;
 static inline void *raw_row(const Plane *p, int img, int slot)
@@ -131,10 +131,6 @@ static inline fm_vf ds_x86(fm_vf s0, fm_vf s1, fm_vf sc) {
                          _mm_shuffle_ps(s0, s1, 0xdd)), sc);
 }
 #endif
-static inline bool negative_rgb(fm_vf r, fm_vf g, fm_vf b) {
-    fm_vf v = FM_MIN(r, FM_MIN(g, b));
-    return __builtin_expect(FM_X(movemask_ps)(FM_CAST_IF(v < FM_ZERO())), 0);
-}
 static inline fm_vf dot3_x86(fm_vf r, fm_vf g, fm_vf b, float cr, float cg,
                              float cb) {
     return FM_FMA(FM_FMA(FM_FMA(FM_SET(0.0037930734f), b, FM_SET(cb)),
@@ -150,11 +146,22 @@ static inline fm_vf root_pos_x86(fm_vf x) {
     return FM_FMA(y, FM_MUL(y, FM_SUB(x, y3)),
                   fm_rcp(FM_FMA(x, FM_SET(2.0f), y3)));
 }
-static inline fm_vf xyb_y_x86(fm_vf r, fm_vf g, fm_vf b, fm_vf ysh) {
+static inline fm_vf xyb_x86(fm_vf r, fm_vf g, fm_vf b, fm_vf *ox,
+                            bool signed_rgb) {
+    if (signed_rgb) {
+        fm_vf l = dot3_x86(r, g, b, 0.30f, 0.622f, 0.078f);
+        fm_vf m = FM_FMA(l, FM_SET(0.07f), FM_SUB(g, r));
+        fm_vf x = root_pos_x86(FM_MAX(l, FM_SET(1e-12f)));
+        fm_vf y = root_pos_x86(FM_MAX(m, FM_SET(1e-12f)));
+        if (ox) *ox = FM_MUL(FM_SUB(x, y), FM_SET(7.0f));
+        return FM_MUL(FM_ADD(x, y), FM_SET(0.5f));
+    }
     fm_vf m = dot3_x86(r, g, b, 0.265f, 0.657f, 0.078f), c = root_pos_x86(m);
     fm_vf u = FM_MUL(FM_MUL(FM_SET(0.035f), FM_SUB(r, g)), FM_RCP0(m));
-    return FM_SUB(FM_MUL(c, FM_FMS(FM_SET(1.0f), FM_SET(1.0f / 9),
-                                   FM_MUL(u, u))), ysh);
+    fm_vf u2 = FM_MUL(u, u), one = FM_SET(1.0f);
+    if (ox) *ox = FM_MUL(FM_MUL(FM_MUL(c, FM_SET(14.0f / 3)), u),
+                         FM_FMA(one, FM_SET(5.0f / 27), u2));
+    return FM_MUL(c, FM_FMS(one, FM_SET(1.0f / 9), u2));
 }
 static inline void load_rgb_f32_x86(const uint8_t *p, fm_vf *r, fm_vf *g,
                                     fm_vf *b) {
@@ -709,35 +716,27 @@ static void xyb_row_f32(const float *r, const float *g, const float *b,
     void *oyv = raw_row(&pl[1], img, slot);
     void *obv = pl[2].raw[img] ? raw_row(&pl[2], img, slot) : NULL;
 #if FM_X86
-    fm_vf one = FM_SET(1.0f), ysh = FM_SET(s->y_shift);
+    fm_vf ysh = FM_SET(s->y_shift);
     for (; x + FM_VW <= w; x += FM_VW) {
         fm_vf vr = FM_LD(r + x), vg = FM_LD(g + x), vb = FM_LD(b + x);
-        if (negative_rgb(vr, vg, vb)) break;
-        fm_vf m = dot3_x86(vr, vg, vb, 0.265f, 0.657f, 0.078f);
-        fm_vf c = root_pos_x86(m), u = FM_MUL(FM_MUL(FM_SET(0.035f),
-            FM_SUB(vr, vg)), FM_RCP0(m)), u2 = FM_MUL(u, u);
-        fm_vf yy = FM_MUL(c, FM_FMS(one, FM_SET(1.0f / 9), u2));
+        fm_vf vx, yy = xyb_x86(vr, vg, vb, &vx, s->signed_rgb);
         FM_ST((float *)oyv + x, FM_SUB(yy, ysh));
-        if (oxv) FM_ST((float *)oxv + x, FM_MUL(FM_MUL(FM_MUL(c,
-            FM_SET(14.0f / 3)), u), FM_FMA(one, FM_SET(5.0f / 27), u2)));
+        if (oxv) FM_ST((float *)oxv + x, vx);
         if (obv) FM_ST((float *)obv + x, FM_SUB(root_pos_x86(FM_MAX(
             dot3_x86(vr, vg, vb, 0.24342269f, 0.20476745f, 0.55180986f),
             FM_SET(1e-12f))), yy));
     }
 #elif FM_NEON
-    vf4 one = F4(1.0f), ysh = F4(s->y_shift);
+    vf4 ysh = F4(s->y_shift);
     for (; x + 4 <= w; x += 4) {
         vf4 vr = vld1q_f32(r + x), vg = vld1q_f32(g + x), vb = vld1q_f32(b + x);
-        if (__builtin_expect(vminvq_f32(
-                vminq_f32(vr, vminq_f32(vg, vb))) < 0, 0)) break;
-        vf4 m = dot3_f32(vr, vg, vb, 0.265f, 0.657f, 0.078f), c = root4_pos(m);
-        vf4 u = vmulq_f32(vmulq_f32(F4(0.035f), vsubq_f32(vr, vg)),
-                          vrecpeq_f32(m)), u2 = vmulq_f32(u, u);
-        vf4 yy = vmulq_f32(c, vfmsq_f32(one, F4(1.0f / 9), u2));
+        vf4 l = dot3_f32(vr, vg, vb, 0.30f, 0.622f, 0.078f);
+        vf4 m = vfmaq_f32(l, F4(0.07f), vsubq_f32(vg, vr));
+        vf4 cx = root4_pos(vmaxq_f32(l, F4(1e-12f)));
+        vf4 cy = root4_pos(vmaxq_f32(m, F4(1e-12f)));
+        vf4 yy = vmulq_f32(vaddq_f32(cx, cy), F4(0.5f));
         st4(oyv, x, pl[1].fp16, vsubq_f32(yy, ysh));
-        if (oxv) st4(oxv, x, pl[0].fp16, vmulq_f32(vmulq_f32(
-            vmulq_f32(c, F4(14.0f / 3)), u),
-            vfmaq_f32(one, F4(5.0f / 27), u2)));
+        if (oxv) st4(oxv, x, pl[0].fp16, vmulq_f32(vsubq_f32(cx, cy), F4(7)));
         if (obv) st4(obv, x, pl[2].fp16, vsubq_f32(root4_pos(vmaxq_f32(
             dot3_f32(vr, vg, vb, 0.24342269f, 0.20476745f, 0.55180986f),
             F4(1e-12f))), yy));
@@ -826,19 +825,18 @@ FNOI void load_pair_tail(const uint8_t *r0, const uint8_t *r1, void *oy0,
     }
 }
 #if FM_X86
-FINL bool load_row_x86(const uint8_t *rp, float *op, float *df, int wm, int nw,
-                       fm_vf vysh, bool add, bool lin) {
+FINL void load_row_x86(const uint8_t *rp, float *op, float *df, int wm, int nw,
+                       const Scale *s, bool add, bool lin) {
+    fm_vf vysh = FM_SET(s->y_shift);
     int st = lin ? 12 : 3;
     for (int i = 0; i < wm; i += 2 * FM_VW) {
         fm_vf v[2][3];
         for (int h = 0; h < 2; h++) {
             const uint8_t *p = rp + (size_t)(i + h * FM_VW) * st;
-            if (lin) {
-                load_rgb_f32_x86(p, &v[h][0], &v[h][1], &v[h][2]);
-                if (negative_rgb(v[h][0], v[h][1], v[h][2])) return false;
-            } else load_rgb_u8_x86(p, &v[h][0], &v[h][1], &v[h][2], h);
-            FM_ST(op + i + h * FM_VW,
-                  xyb_y_x86(v[h][0], v[h][1], v[h][2], vysh));
+            if (lin) load_rgb_f32_x86(p, &v[h][0], &v[h][1], &v[h][2]);
+            else load_rgb_u8_x86(p, &v[h][0], &v[h][1], &v[h][2], h);
+            fm_vf y = xyb_x86(v[h][0], v[h][1], v[h][2], NULL, s->signed_rgb);
+            FM_ST(op + i + h * FM_VW, FM_SUB(y, vysh));
         }
         for (int c = 0; c < 3; c++) {
             float *dp = df + (size_t)c * nw + i / 2;
@@ -846,18 +844,20 @@ FINL bool load_row_x86(const uint8_t *rp, float *op, float *df, int wm, int nw,
             FM_ST(dp, add ? FM_ADD(FM_LD(dp), s) : s);
         }
     }
-    return true;
 }
 #endif
 FINL void load_pair_core(const uint8_t *r0, const uint8_t *r1, void *oy0,
-                         void *oy1, void *dr, bool ds16, int w, bool two,
-                         float ysh, bool lin) {
-    int x = 0;
+                         void *oy1, void *dr, bool two, const Scale *s,
+                         bool lin) {
+    float ysh = s->y_shift;
+    bool ds16 = s->plane[1].fp16;
+    int x = 0, w = s->w;
 #if FM_X86
     if (two && dr) {
         int nw = (w + 1) / 2, wm = w & ~(2 * FM_VW - 1);
-        if (load_row_x86(r0, oy0, dr, wm, nw, FM_SET(ysh), false, lin) &&
-            load_row_x86(r1, oy1, dr, wm, nw, FM_SET(ysh), true, lin)) x = wm;
+        load_row_x86(r0, oy0, dr, wm, nw, s, false, lin);
+        load_row_x86(r1, oy1, dr, wm, nw, s, true, lin);
+        x = wm;
     }
 #endif
 #if S2_FP16
@@ -875,9 +875,9 @@ FINL void load_pair_core(const uint8_t *r0, const uint8_t *r1, void *oy0,
     if (x < w) load_pair_tail(r0, r1, oy0, oy1, dr, ds16, x, w, two, ysh, lin);
 }
 #define DEF_LOAD_PAIR(N, L) FNOI void load_pair_##N(const uint8_t *r0, \
-    const uint8_t *r1, void *oy0, void *oy1, void *dr, bool ds16, int w, \
-    bool two, float ysh) \
-    { load_pair_core(r0, r1, oy0, oy1, dr, ds16, w, two, ysh, L); }
+    const uint8_t *r1, void *oy0, void *oy1, void *dr, \
+    bool two, const Scale *s) \
+    { load_pair_core(r0, r1, oy0, oy1, dr, two, s, L); }
 DEF_LOAD_PAIR(u8, false) DEF_LOAD_PAIR(f32, true)
 #undef DEF_LOAD_PAIR
 static double score(double v) {
@@ -962,10 +962,10 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
     if (ref->width != dist->width || ref->height != dist->height)
         return FMETRICS_ERR_DIMENSION_MISMATCH;
     FmetricsErr err;
-    bool sdr = S2_FP16;
-    bool *check = S2_FP16 ? &sdr : NULL;
-    if ((err = fmetrics_validate_limit(ref, 0x7e800000u, check, NULL)) ||
-        (err = fmetrics_validate_limit(dist, 0x7e800000u, check, NULL)))
+    bool signed_rgb = false;
+    float peak = 1;
+    if ((err = fmetrics_validate_limit(ref, 0x7e800000u, &signed_rgb, &peak)) ||
+        (err = fmetrics_validate_limit(dist, 0x7e800000u, &signed_rgb, &peak)))
         return err;
     int w = (int)ref->width, h = (int)ref->height;
     if ((size_t)w > (SIZE_MAX - 65536) / 2560 ||
@@ -978,12 +978,14 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
         return FMETRICS_OK;
     }
     float y_shift = est_y_shift(ref);
+    bool sdr = S2_FP16 && !signed_rgb && peak <= 1;
     if (sdr && fabsf(est_y_shift(dist) - y_shift) > 0.125f) sdr = false;
     Scale scales[5] = {0}; size_t size = 0;
     setup_scales(scales, w, h, sdr, y_shift, map != NULL, NULL, &size);
     if (!workspace_reserve(ws, size)) return FMETRICS_ERR_OUT_OF_MEMORY;
     int count = setup_scales(scales, w, h, sdr, y_shift, map != NULL,
                              &ws->scratch, NULL);
+    for (int i = 0; i < count; i++) scales[i].signed_rgb = signed_rgb;
     double total = 0;
     if (count) {
         Scale *s0 = &scales[0]; Plane *py = &s0->plane[1];
@@ -999,7 +1001,7 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
                 (fmetrics_is_linear(in) ? load_pair_f32 : load_pair_u8)(
                     d + (size_t)y * in->stride, d + (size_t)y1 * in->stride,
                     raw_row(py, img, y % 12), raw_row(py, img, y1 % 12),
-                    dr, ds16, w, two, y_shift);
+                    dr, two, s0);
             }
             horiz_row(py, w, y % 12); if (two) horiz_row(py, w, y1 % 12);
             maybe_quad(s0, y1); if (s0->next) push(s0->next);

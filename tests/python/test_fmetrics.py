@@ -57,6 +57,13 @@ def test_iwssim_stripes(images, period, level, expected):
     assert fmetrics.iwssim(ref, level - ref) == pytest.approx(expected, abs=0.025)
 
 
+def test_iwssim_shifted_edge(images):
+    ref, dist = images
+    ref[:, :96] = dist[:, :98] = 64
+    ref[:, 96:] = dist[:, 98:] = 192
+    assert fmetrics.iwssim(ref, dist) == pytest.approx(0.623, abs=0.04)
+
+
 def test_ssimu2_signed_zero():
     ref = np.full((16, 16, 3), 0.015, dtype=np.float32)
     dist = np.full_like(ref, 0.783)
@@ -157,6 +164,10 @@ def test_float32(images):
     distorted = distorted.astype(np.float32) / 255.0
     distorted[80:112, 80:112, 1:] = -0.1
     assert math.isfinite(fmetrics.ssimu2(reference, distorted))
+    reference[:, :, 0] = 1
+    distorted[:] = reference
+    distorted[0, 0, 1] = -1e-14
+    assert fmetrics.ssimu2(reference, distorted) == pytest.approx(100)
 
 
 def test_invalid_shape():

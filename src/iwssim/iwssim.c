@@ -247,9 +247,9 @@ static void compute_ev_mp(double a[10][10], int nf, float ev[12],
         ev[o++] = sv[lo++];
         if (lo <= hi) ev[o++] = sv[hi--];
     }
-    double es = sp > 0 ? sa / sp : 0;
+    double es = sp > 0 ? sa / sp : 0, tol = fmax(1e-12, ev[1] * 1e-6);
     for (int c = 0; c < nf; c++)
-        il[c] = a[c][c] * es > 1e-12 ? 1 / (a[c][c] * es) : 0;
+        il[c] = a[c][c] * es > tol ? 1 / (a[c][c] * es) : 0;
     for (int r = 0, mi = 0; r < nf; r++, mi += nf < 10)
         for (int c = r; c < nf; c++) {
             double s = 0;
@@ -1117,7 +1117,7 @@ static IW_NOINLINE void cov_row_parent2(
 
 static IW_NOINLINE void compute_cov_matrix(
     const iw_band_t *ref, int w, int h, const iw_band_t *ptmp, int ph,
-    double cov[10][10], ScratchBuffer *scratch, bool precise) {
+    double cov[10][10], ScratchBuffer *scratch) {
     bool up = ptmp != NULL;
     double t0[9] = {0}, tm[9] = {0}, tb[9] = {0}, pc[10] = {0}, is2 = 1;
     int y = 1;
@@ -1143,7 +1143,7 @@ static IW_NOINLINE void compute_cov_matrix(
 #else
     (void)scratch;
 #endif
-    for (; !precise && y + 1 < h - 1; y += 2) {
+    for (; y + 1 < h - 1; y += 2) {
         const iw_band_t *u0 = ref + (size_t)(y - 1) * w;
         const iw_band_t *u[4] = {u0, u0 + w, u0 + 2 * (size_t)w,
                                  u0 + 3 * (size_t)w};
@@ -1169,7 +1169,7 @@ static IW_NOINLINE void compute_cov_matrix(
         }
     }
 #define DL diff_row_lags_add
-    for (; y < h - 1; y++) {
+    if (y < h - 1) {
         const iw_band_t *u0 = ref + (size_t)(y - 1) * w;
         DL(u0, u0, w, 1, t0); DL(u0, u0 + w, w, 1, tm);
         DL(u0, u0 + 2 * (size_t)w, w, 1, tb);
@@ -1223,7 +1223,7 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
                               &ptmp, scratch))
         return false;
     double cov[10][10] = {0}, acc[3] = {0};
-    compute_cov_matrix(ref, w, h, ptmp, ph, cov, scratch, false);
+    compute_cov_matrix(ref, w, h, ptmp, ph, cov, scratch);
     Enlarge2Coeff *yc = NULL;
     if (up) {
         if (!(yc = scratch_alloc(scratch, (size_t)h * sizeof(*yc))))
@@ -1276,10 +1276,6 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
     }
     IwScaleP sp = {0};
     compute_ev_mp(cov, nf, sp.ev, sp.mp10);
-    if (FM_X86 && sp.ev[0] < sp.ev[1] * 1e-6f) {
-        compute_cov_matrix(ref, w, h, ptmp, ph, cov, scratch, true);
-        compute_ev_mp(cov, nf, sp.ev, sp.mp10);
-    }
 #if FM_X86
     for (int i = 0; i < 55; i++) sp.mpv[i] = FM_SET(sp.mp10[i]);
     for (int i = 0; i < nf; i++) sp.vev[i] = FM_SET(2.5f * sp.ev[i]);
@@ -1390,6 +1386,14 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
     }
 #undef LTR
 #undef RP
+    if (!up) {
+        const float noise_floor = IW_PUT_L(0.001f);
+        float peak = 0;
+        for (int y = 5; y < h - 5 && peak < noise_floor; y++)
+            for (int x = 5; x < w - 5; x++)
+                peak = fmaxf(peak, fabsf(ref[(size_t)y * w + x]));
+        if (peak < noise_floor) acc[1] = 0;
+    }
     *out_wmcs = acc[1] > 0 ? acc[0] / acc[1] : acc[2] / ((double)ow * oh);
     scratch_reset(scratch, mark);
     return true;

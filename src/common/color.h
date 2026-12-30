@@ -49,7 +49,8 @@ static inline FmetricsErr fmetrics_rgb_layout(const FmetricsImg *img) {
 
 static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
                                                   uint32_t limit,
-                                                  bool *sdr, float *peak_out) {
+                                                  bool *negative,
+                                                  float *peak_out) {
     FmetricsErr err = fmetrics_rgb_layout(img);
     if (err || !fmetrics_is_linear(img)) return err;
     uint32_t high = 0, raw_max = 0;
@@ -63,30 +64,30 @@ static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
         for (; x + 16 <= n; x += 16) for (int k = 0; k < 4; k++) {
             uint8x16_t v = vld1q_u8(row + x * 4 + k * 16);
             uint32x4_t u = vreinterpretq_u32_u8(v);
-            if (sdr) raw = vmaxq_u32(raw, u);
+            if (negative) raw = vmaxq_u32(raw, u);
             acc[k] = vmaxq_u32(acc[k], vshlq_n_u32(u, 1));
         }
         uint32x4_t peak = vmaxq_u32(vmaxq_u32(acc[0], acc[1]),
                                     vmaxq_u32(acc[2], acc[3]));
         for (; x + 4 <= n; x += 4) {
             uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(row + x * 4));
-            if (sdr) raw = vmaxq_u32(raw, v);
+            if (negative) raw = vmaxq_u32(raw, v);
             peak = vmaxq_u32(peak, vshlq_n_u32(v, 1));
         }
         uint32_t max_abs = vmaxvq_u32(peak) >> 1;
         if (max_abs > high) high = max_abs;
-        if (sdr && vmaxvq_u32(raw) > raw_max) raw_max = vmaxvq_u32(raw);
+        if (negative && vmaxvq_u32(raw) > raw_max) raw_max = vmaxvq_u32(raw);
 #endif
         for (; x < n; x++) {
             uint32_t bits;
             memcpy(&bits, row + x * sizeof(float), sizeof(bits));
-            if (sdr && bits > raw_max) raw_max = bits;
+            if (negative && bits > raw_max) raw_max = bits;
             bits &= 0x7fffffffu;
             if (bits > high) high = bits;
         }
         if (high >= limit) return FMETRICS_ERR_INVALID_ARGUMENT;
     }
-    if (sdr && (high > 0x3f800000u || raw_max > 0x80000000u)) *sdr = false;
+    if (negative && raw_max > 0x80000000u) *negative = true;
     if (peak_out) {
         float v;
         memcpy(&v, &high, sizeof(v));

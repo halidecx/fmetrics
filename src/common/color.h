@@ -120,20 +120,6 @@ static inline void fmetrics_linear_rgb(const FmetricsImg *img,
         rgb[ch] = fmetrics_srgb_linear(row[x * 3 + ch] / 255.0f);
 }
 
-static inline double fmetrics_sdr_luma(const FmetricsImg *img,
-                                       size_t x, size_t y)
-{
-    float rgb[3];
-    fmetrics_linear_rgb(img, x, y, rgb);
-    double encoded[3];
-    for (unsigned ch = 0; ch < 3; ch++) {
-        const double v = fabs(rgb[ch]);
-        encoded[ch] = copysign(v <= 0.0031308 ? 12.92 * v :
-            1.055 * pow(v, 1.0 / 2.4) - 0.055, rgb[ch]) * 255.0;
-    }
-    return 0.299 * encoded[0] + 0.587 * encoded[1] + 0.114 * encoded[2];
-}
-
 static inline float fmetrics_pq_luma(const FmetricsImg *img,
                                     size_t x, size_t y)
 {
@@ -178,7 +164,45 @@ static inline float32x4_t fmetrics_pow4_pos(const float32x4_t x,
 }
 #endif
 
-static inline void fmetrics_luma_row(const FmetricsImg *const img,
+static inline bool fmetrics_linear_luma_row(const uint8_t *row, size_t w,
+                                             float *dst, float scale) {
+    static const float k[3] = {0.299f, 0.587f, 0.114f};
+    size_t x = 0;
+#if FM_NEON
+    uint32x4_t peak = {0};
+    for (; x + 4 <= w; x += 4) {
+        float32x4x3_t rgb = fmetrics_load4(row + x * 12);
+        float32x4_t l = vdupq_n_f32(0);
+        for (int c = 0; c < 3; c++) {
+            float32x4_t v = rgb.val[c], a = vabsq_f32(v);
+            peak = vmaxq_u32(peak, vreinterpretq_u32_f32(a));
+            float32x4_t g = fmetrics_pow4_pos(a, 1.0f / 2.4f);
+            g = vbslq_f32(vcleq_f32(a, vdupq_n_f32(0.0031308f)), a * 12.92f,
+                          g * 1.055f - vdupq_n_f32(0.055f));
+            l = vfmaq_n_f32(l, vbslq_f32(vcltzq_f32(v), -g, g), k[c]);
+        }
+        vst1q_f32(dst + x, l * scale);
+    }
+    if (vmaxvq_u32(peak) >= 0x7f800000u) return false;
+#endif
+    for (; x < w; x++) {
+        float p[3];
+        memcpy(p, row + x * 12, sizeof(p));
+        float l = 0.0f;
+        for (int c = 0; c < 3; c++) {
+            uint32_t bits;
+            memcpy(&bits, p + c, 4);
+            if ((bits & 0x7f800000u) == 0x7f800000u) return false;
+            const float a = fabsf(p[c]);
+            l += k[c] * copysignf(a <= 0.0031308f ? 12.92f * a :
+                1.055f * powf(a, 1.0f / 2.4f) - 0.055f, p[c]);
+        }
+        dst[x] = l * scale;
+    }
+    return true;
+}
+
+static inline bool fmetrics_luma_row(const FmetricsImg *const img,
                                      const size_t y, float *const dst,
                                      const float scale, const bool hdr)
 {
@@ -186,50 +210,49 @@ static inline void fmetrics_luma_row(const FmetricsImg *const img,
     const uint8_t *const row = (const uint8_t *)img->data + y * img->stride;
     size_t x = 0;
     if (!hdr) {
-        if (!fmetrics_is_linear(img)) {
-            const float kr = 0.299f * scale, kg = 0.587f * scale;
-            const float kb = 0.114f * scale;
+        if (fmetrics_is_linear(img))
+            return fmetrics_linear_luma_row(row, w, dst, scale * 255.0f);
+        const float kr = 0.299f * scale, kg = 0.587f * scale;
+        const float kb = 0.114f * scale;
 #if FM_AVX2
-            const __m256i sh = _mm256_setr_epi8(
-                0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11,
-                0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
-            const __m256i w8 = _mm256_set1_epi32(0x09070503);
-            const __m256i w16 = _mm256_set1_epi32(3266 | (415 << 16));
-            const fm_vf vsc = FM_SET(scale * (1.0f / 32768.0f));
+        const __m256i sh = _mm256_setr_epi8(
+            0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11,
+            0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+        const __m256i w8 = _mm256_set1_epi32(0x09070503);
+        const __m256i w16 = _mm256_set1_epi32(3266 | (415 << 16));
+        const fm_vf vsc = FM_SET(scale * (1.0f / 32768.0f));
 #if defined(__clang__)
 #pragma clang loop unroll_count(8)
 #endif
-            for (; x + 10 <= w; x += 8) {
-                __m128i lo = _mm_loadu_si128((const __m128i *)(row + x * 3));
-                __m128i hi = _mm_loadu_si128(
-                    (const __m128i *)(row + x * 3 + 12));
-                __m256i v = _mm256_inserti128_si256(
-                    _mm256_castsi128_si256(lo), hi, 1);
-                v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh), w8);
-                v = _mm256_madd_epi16(v, w16);
-                FM_ST(dst + x, FM_MUL(FM_CVT_IF(v), vsc));
-            }
+        for (; x + 10 <= w; x += 8) {
+            __m128i lo = _mm_loadu_si128((const __m128i *)(row + x * 3));
+            __m128i hi = _mm_loadu_si128(
+                (const __m128i *)(row + x * 3 + 12));
+            __m256i v = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(lo), hi, 1);
+            v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh), w8);
+            v = _mm256_madd_epi16(v, w16);
+            FM_ST(dst + x, FM_MUL(FM_CVT_IF(v), vsc));
+        }
 #elif FM_X86
-            const fm_vi wrb = FM_ISET(9798 | (3735 << 16));
-            for (; x + 5 <= w; x += 4) {
-                const uint8_t *p = row + x * 3;
-                fm_vi lo = _mm_unpacklo_epi32(_mm_loadu_si32(p),
-                                              _mm_loadu_si32(p + 3));
-                fm_vi hi = _mm_unpacklo_epi32(_mm_loadu_si32(p + 6),
-                                              _mm_loadu_si32(p + 9));
-                fm_vi v = _mm_unpacklo_epi64(lo, hi);
-                fm_vi rb = _mm_and_si128(v, FM_ISET(0xff00ff));
-                fm_vi g = _mm_and_si128(_mm_srli_epi32(v, 8), FM_ISET(255));
-                fm_vi l = FM_IADD(_mm_madd_epi16(rb, wrb),
-                                  _mm_madd_epi16(g, FM_ISET(19235)));
-                FM_ST(dst + x, FM_MUL(FM_CVT_IF(l), FM_SET(scale / 32768)));
-            }
+        const fm_vi wrb = FM_ISET(9798 | (3735 << 16));
+        for (; x + 5 <= w; x += 4) {
+            const uint8_t *p = row + x * 3;
+            fm_vi lo = _mm_unpacklo_epi32(_mm_loadu_si32(p),
+                                          _mm_loadu_si32(p + 3));
+            fm_vi hi = _mm_unpacklo_epi32(_mm_loadu_si32(p + 6),
+                                          _mm_loadu_si32(p + 9));
+            fm_vi v = _mm_unpacklo_epi64(lo, hi);
+            fm_vi rb = _mm_and_si128(v, FM_ISET(0xff00ff));
+            fm_vi g = _mm_and_si128(_mm_srli_epi32(v, 8), FM_ISET(255));
+            fm_vi l = FM_IADD(_mm_madd_epi16(rb, wrb),
+                              _mm_madd_epi16(g, FM_ISET(19235)));
+            FM_ST(dst + x, FM_MUL(FM_CVT_IF(l), FM_SET(scale / 32768)));
+        }
 #endif
-            for (; x < w; x++) dst[x] = kr * row[x * 3] +
-                kg * row[x * 3 + 1] + kb * row[x * 3 + 2];
-        } else for (; x < w; x++)
-            dst[x] = (float)(fmetrics_sdr_luma(img, x, y) * scale);
-        return;
+        for (; x < w; x++) dst[x] = kr * row[x * 3] +
+            kg * row[x * 3 + 1] + kb * row[x * 3 + 2];
+        return true;
     }
     const float hscale = 255.0f * scale;
 #if FM_NEON
@@ -252,6 +275,7 @@ static inline void fmetrics_luma_row(const FmetricsImg *const img,
     }
 #endif
     for (; x < w; x++) dst[x] = hscale * fmetrics_pq_luma(img, x, y);
+    return true;
 }
 
 #endif

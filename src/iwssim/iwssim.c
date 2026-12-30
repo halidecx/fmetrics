@@ -31,7 +31,6 @@
 typedef float16_t iw_band_t, f16;
 typedef float16x8_t f16x8;
 typedef float32x4_t f32x4;
-typedef int16x8_t s16x8;
 typedef uint16x8_t u16x8;
 #define IW_PUT_L(v) ((f16)((v) * 0.0625f))
 #else
@@ -152,9 +151,10 @@ static void diff_row_lags_add(const iw_band_t *restrict a,
     expand_add(a, b, w, s, sg, out);
 }
 
-static IW_NOINLINE bool reduce_and_laplacian_f32(
-    const FmetricsImg *img, bool hdr, const float *g_in, int w, int h,
-    iw_band_t *l_out, float *g_out, int ow, int oh, ScratchBuffer *scratch) {
+static IW_NOINLINE bool reduce_and_laplacian(
+    const FmetricsImg *img, bool hdr, const float *restrict g_in, int w, int h,
+    iw_band_t *restrict l_out, float *restrict g_out, int ow, int oh,
+    ScratchBuffer *scratch) {
     ScratchMark mark = scratch_mark(scratch);
     float *p = scratch_alloc(
         scratch, (5 * (size_t)ow + (img ? 11 : 3) * (size_t)w) * 4);
@@ -318,20 +318,6 @@ static inline IW_AINLINE f16x8 fma_l16(f16x8 a, f16x8 b, f16x8 m, int l) {
     }
 #undef F
 }
-
-static inline f16x8 iw_lin_srgb8_unit_f16(f16x8 a) {
-#define D(v) vdupq_n_f16((f16)(v))
-    f16x8 t = vsqrtq_f16(vsqrtq_f16(a));
-    f16x8 h = vfmaq_f16(D(0.2727522f), t, D(-0.0627590f));
-    h = vfmaq_f16(D(-0.5575556f), t, h); h = vfmaq_f16(D(1.2442140f), t, h);
-    h = vfmaq_f16(D(0.1649740f), t, h); h = vfmaq_f16(D(-0.0616297f), t, h);
-    return vbslq_f16(vcleq_f16(a, D(0.0031308f)), vmulq_f16(a, D(12.92f)), h);
-#undef D
-}
-
-#define BINOM5_S16(r0, r1, r2, r3, r4) vrhaddq_s16( \
-    vrhaddq_s16(vhaddq_s16(vhaddq_s16(r0, r4), r2), r2), vhaddq_s16(r1, r3))
-#define EXPEV_S16(p, c, n) vrhaddq_s16(vhaddq_s16(vhaddq_s16(p, n), c), c)
 
 static inline IW_AINLINE f16x8 hblur8_f16(const f16 *restrict s, f16x8 p[3],
                                           f16 *restrict ld, f16x8 kv, int o) {
@@ -641,103 +627,18 @@ static IW_NOINLINE void iw_combine_tile2_f16(
 #if FM_AVX2
 #define IW_CMPGE(a, b) _mm256_cmp_ps((a), (b), _CMP_GE_OQ)
 #define IW_SRL3(a) _mm256_srli_epi32(FM_CAST_FI(a), 3)
-#define IW_I16W 16
-#define I16_LD(p) _mm256_loadu_si256((const __m256i *)(p))
-#define I16_ST(p, v) _mm256_storeu_si256((__m256i *)(p), (v))
-#define I16_ADD(a, b) _mm256_add_epi16((a), (b))
-#define I16_SUB(a, b) _mm256_sub_epi16((a), (b))
-#define I16_AVG(a, b) _mm256_avg_epu16((a), (b))
-#define I16_SRL1(a) _mm256_srli_epi16((a), 1)
 #define IW_INTST(p, e, o) do { \
     fm_vf _l = _mm256_unpacklo_ps(e, o), _h = _mm256_unpackhi_ps(e, o); \
     FM_ST(p, _mm256_permute2f128_ps(_l, _h, 0x20)); \
     FM_ST((p) + 8, _mm256_permute2f128_ps(_l, _h, 0x31)); \
 } while (0)
-#define IW_ALN(a, b, n) FM_CAST_IF(_mm256_alignr_epi8( \
-    FM_CAST_FI(a), FM_CAST_FI(b), (n)))
-static inline IW_AINLINE fm_vf iw_hb7_v(fm_vf lo, fm_vf c, fm_vf hi,
-                                        const fm_vf k[4], fm_vf *ls) {
-    fm_vf s1 = FM_ADD(IW_ALN(c, lo, 12), IW_ALN(hi, c, 4));
-    if (ls) *ls = FM_ADD(s1, c);
-    fm_vf o = FM_FMA(FM_MUL(c, k[3]), k[2], s1);
-    o = FM_FMA(o, k[1], FM_ADD(IW_ALN(c, lo, 8), IW_ALN(hi, c, 8)));
-    return FM_FMA(o, k[0], FM_ADD(IW_ALN(c, lo, 4), IW_ALN(hi, c, 12)));
-}
-#undef IW_ALN
-static inline IW_AINLINE void iw_deint16(const int16_t *p, fm_vi *e, fm_vi *o) {
-    __m256i sh = _mm256_setr_epi8(
-        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
-        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
-    fm_vi a = _mm256_shuffle_epi8(I16_LD(p), sh);
-    fm_vi b = _mm256_shuffle_epi8(I16_LD(p + 16), sh);
-    fm_vi lo = _mm256_permute2x128_si256(a, b, 0x20);
-    fm_vi hi = _mm256_permute2x128_si256(a, b, 0x31);
-    *e = _mm256_unpacklo_epi64(lo, hi); *o = _mm256_unpackhi_epi64(lo, hi);
-}
-static inline IW_AINLINE void iw_sh12_16(fm_vi a, fm_vi b, fm_vi *s1,
-                                         fm_vi *s2) {
-    fm_vi ab = _mm256_permute2x128_si256(a, b, 0x21);
-    *s1 = _mm256_alignr_epi8(ab, a, 2);
-    if (s2) *s2 = _mm256_alignr_epi8(ab, a, 4);
-}
-static inline IW_AINLINE void iw_intst16(int16_t *p, fm_vi e, fm_vi o) {
-    fm_vi lo = _mm256_unpacklo_epi16(e, o), hi = _mm256_unpackhi_epi16(e, o);
-    I16_ST(p, _mm256_permute2x128_si256(lo, hi, 0x20));
-    I16_ST(p + 16, _mm256_permute2x128_si256(lo, hi, 0x31));
-}
-static inline IW_AINLINE void iw_st_i16_f32(float *dst, fm_vi vi, fm_vf vsc) {
-    FM_ST(dst, FM_MUL(FM_CVT_IF(_mm256_cvtepi16_epi32(
-        _mm256_castsi256_si128(vi))), vsc));
-    FM_ST(dst + 8, FM_MUL(FM_CVT_IF(_mm256_cvtepi16_epi32(
-        _mm256_extracti128_si256(vi, 1))), vsc));
-}
 #else
 #define IW_CMPGE(a, b) _mm_cmpge_ps((a), (b))
 #define IW_SRL3(a) _mm_srli_epi32(FM_CAST_FI(a), 3)
-#define IW_I16W 8
-#define I16_LD(p) _mm_loadu_si128((const __m128i *)(p))
-#define I16_ST(p, v) _mm_storeu_si128((__m128i *)(p), (v))
-#define I16_ADD(a, b) _mm_add_epi16((a), (b))
-#define I16_SUB(a, b) _mm_sub_epi16((a), (b))
-#define I16_AVG(a, b) _mm_avg_epu16((a), (b))
-#define I16_SRL1(a) _mm_srli_epi16((a), 1)
 #define IW_INTST(p, e, o) do { \
     FM_ST(p, _mm_unpacklo_ps(e, o)); FM_ST((p) + 4, _mm_unpackhi_ps(e, o)); \
 } while (0)
-static inline IW_AINLINE fm_vf iw_hb7_v(fm_vf m, fm_vf c, fm_vf n,
-                                        const fm_vf k[4], fm_vf *ls) {
-    fm_vf m2 = _mm_shuffle_ps(m, c, 0x4e), p2 = _mm_shuffle_ps(c, n, 0x4e);
-    fm_vf m1 = _mm_shuffle_ps(m2, c, 0x99), p1 = _mm_shuffle_ps(c, p2, 0x99);
-    fm_vf m3 = _mm_shuffle_ps(m, m2, 0x99), p3 = _mm_shuffle_ps(p2, n, 0x99);
-    fm_vf s1 = FM_ADD(m1, p1);
-    if (ls) *ls = FM_ADD(s1, c);
-    fm_vf o = FM_FMA(FM_MUL(c, k[3]), k[2], s1);
-    return FM_FMA(FM_FMA(o, k[1], FM_ADD(m2, p2)), k[0], FM_ADD(m3, p3));
-}
-static inline IW_AINLINE void iw_deint16(const int16_t *p, fm_vi *e, fm_vi *o) {
-    fm_vi a = I16_LD(p), b = I16_LD(p + 8), m = _mm_set1_epi32(0xffff);
-    *e = _mm_packs_epi32(_mm_and_si128(a, m), _mm_and_si128(b, m));
-    *o = _mm_packs_epi32(_mm_srli_epi32(a, 16), _mm_srli_epi32(b, 16));
-}
-static inline IW_AINLINE void iw_sh12_16(fm_vi a, fm_vi b, fm_vi *s1,
-                                         fm_vi *s2) {
-    *s1 = _mm_or_si128(_mm_srli_si128(a, 2), _mm_slli_si128(b, 14));
-    if (s2) *s2 = _mm_or_si128(_mm_srli_si128(a, 4), _mm_slli_si128(b, 12));
-}
-static inline IW_AINLINE void iw_intst16(int16_t *p, fm_vi e, fm_vi o) {
-    I16_ST(p, _mm_unpacklo_epi16(e, o));
-    I16_ST(p + 8, _mm_unpackhi_epi16(e, o));
-}
-static inline IW_AINLINE void iw_st_i16_f32(float *dst, fm_vi vi, fm_vf vsc) {
-    fm_vi sg = _mm_cmpgt_epi16(_mm_setzero_si128(), vi);
-    FM_ST(dst, FM_MUL(FM_CVT_IF(_mm_unpacklo_epi16(vi, sg)), vsc));
-    FM_ST(dst + 4, FM_MUL(FM_CVT_IF(_mm_unpackhi_epi16(vi, sg)), vsc));
-}
 #endif
-#define VH_U16(a, b) I16_SRL1(I16_ADD((a), (b)))
-#define BINOM5_X86(r0, r1, r2, r3, r4) \
-    I16_AVG(I16_AVG(VH_U16(VH_U16(r0, r4), r2), r2), VH_U16(r1, r3))
-#define EXPEV_X86(p, c, n) I16_AVG(VH_U16(VH_U16(p, n), c), c)
 #endif
 
 typedef struct {
@@ -747,34 +648,37 @@ typedef struct {
 #endif
 } IwScaleP;
 
-static IW_NOINLINE void gauss7_vblur4_f32(const float *restrict ring, int y0,
-                                          float *const d[4], int n,
-                                          const float *restrict k) {
-    const float *r[10];
-    for (int i = 0; i < 10; i++)
-        r[i] = ring + (size_t)((y0 + 2 + i) & 15) * IWSSIM_STRIDE;
+static IW_NOINLINE void gauss11_vblur_f32(float *const ring[16], int y,
+                                          float *const d[4], int n, int nr,
+                                          const float *k) {
+    const float *r[14];
+    for (int i = 0; i < 10 + nr; i++) r[i] = ring[(y + i) & 15];
     int x = 0;
 #if FM_X86
-    fm_vf kv[3] = {FM_SET(k[1]), FM_SET(k[2]), FM_SET(k[3])};
-    for (; x + FM_VW <= n; x += FM_VW) {
-        fm_vf v[10], a[4];
-        for (int i = 0; i < 4; i++)
-            a[i] = FM_MUL(kv[2], (v[i + 3] = FM_LD(r[i + 3] + x)));
-        for (int l = 2; l >= 0; l--) {
-            v[l] = FM_LD(r[l] + x); v[9 - l] = FM_LD(r[9 - l] + x);
-            for (int i = 0; i < 4; i++) {
-                fm_vf s = FM_ADD(v[l + i], v[6 - l + i]);
-                a[i] = l ? FM_FMA(a[i], kv[l - 1], s) : FM_ADD(a[i], s);
+    if (nr == 4) for (; x + FM_VW <= n; x += FM_VW) {
+        fm_vf a[4];
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+        for (int i = 0; i < 14; i++) {
+            fm_vf v = FM_LD(r[i] + x);
+            for (int j = 0; j < 4; j++) {
+                int t = i - j;
+                if (t == 0) a[j] = v;
+                else if (t == 10) a[j] = FM_ADD(a[j], v);
+                else if (t > 0 && t < 10)
+                    a[j] = FM_FMA(a[j], v, FM_SET(k[t > 5 ? 10 - t : t]));
             }
         }
-        for (int i = 0; i < 4; i++) FM_ST(d[i] + x, a[i]);
+        for (int j = 0; j < 4; j++) FM_ST(d[j] + x, a[j]);
     }
 #endif
-    for (; x < n; x++)
-        for (int i = 0; i < 4; i++)
-            d[i][x] = k[3] * r[i + 3][x] + k[2] * (r[i + 2][x] + r[i + 4][x]) +
-                      k[1] * (r[i + 1][x] + r[i + 5][x]) +
-                      r[i][x] + r[i + 6][x];
+    for (int j = 0; j < nr; j++) for (int i = x; i < n; i++) {
+        float a = k[5] * r[j + 5][i];
+        for (int t = 0; t < 5; t++)
+            a += k[t] * (r[j + t][i] + r[j + 10 - t][i]);
+        d[j][i] = a;
+    }
 }
 
 static IW_NOINLINE void cs_row4_from_f32(float *const v[4][4],
@@ -808,74 +712,30 @@ static inline IW_AINLINE void load_tile_row_core(
     float *const gh[4][16], float *restrict lp, const float *restrict k,
     bool dl) {
     size_t st = IWSSIM_STRIDE;
-    float *g0 = gh[0][gs], *g1 = gh[1][gs], *g2 = gh[2][gs], *g3 = gh[3][gs];
-    int x = 0;
-#if FM_X86
-    int vlim = tw + 5 - 2 * FM_VW;
-    if (vlim >= 0) {
-        fm_vf kv[4] = {FM_SET(k[0]), FM_SET(k[1]), FM_SET(k[2]), FM_SET(k[3])};
-        const float *a = rr + 5, *b = dr + 5;
-        fm_vf a0, b0;
-        if (FM_VW == 8) {
-            float pa[8] = {0, 0, 0, rr[0], rr[1], rr[2], rr[3], rr[4]};
-            float pb[8] = {0, 0, 0, dr[0], dr[1], dr[2], dr[3], dr[4]};
-            a0 = FM_LD(pa); b0 = FM_LD(pb);
-        } else a0 = FM_LD(a - 4), b0 = FM_LD(b - 4);
-        fm_vf a1 = FM_LD(a), b1 = FM_LD(b), c0 = FM_MUL(a0, b0);
-        fm_vf c1 = FM_MUL(a1, b1), t0 = FM_SUB(a0, b0), t1 = FM_SUB(a1, b1);
-        fm_vf d0 = FM_MUL(t0, t0), d1 = FM_MUL(t1, t1);
-#if FM_AVX2
-        fm_vf clo = _mm256_permute2f128_ps(c0, c1, 0x21);
-        fm_vf dlo = _mm256_permute2f128_ps(d0, d1, 0x21);
-#endif
-#define HB7S(s, v1, gd, ld) do { \
-        fm_vf s1 = FM_ADD(FM_LD((s) + x - 1), FM_LD((s) + x + 1)); \
-        if (dl) FM_ST((ld) + x, FM_ADD(s1, (v1))); \
-        fm_vf o = FM_FMA(FM_FMA(FM_MUL((v1), kv[3]), kv[2], s1), kv[1], \
-                         FM_ADD(FM_LD((s) + x - 2), FM_LD((s) + x + 2))); \
-        FM_ST((gd) + x, FM_FMA(o, kv[0], FM_ADD(FM_LD((s) + x - 3), \
-                                                FM_LD((s) + x + 3)))); \
-    } while (0)
-        for (; x <= vlim; x += FM_VW) {
-            fm_vf an = FM_LD(a + x + FM_VW), bn = FM_LD(b + x + FM_VW);
-            HB7S(a, a1, g0, lp); HB7S(b, b1, g1, lp + st);
-            fm_vf cn = FM_MUL(an, bn), df = FM_SUB(an, bn);
-            fm_vf dn = FM_MUL(df, df), ls2;
-#if FM_AVX2
-            fm_vf chi = _mm256_permute2f128_ps(c1, cn, 0x21);
-            fm_vf dhi = _mm256_permute2f128_ps(d1, dn, 0x21);
-            FM_ST(g2 + x, iw_hb7_v(clo, c1, chi, kv, dl ? &ls2 : NULL));
-            FM_ST(g3 + x, iw_hb7_v(dlo, d1, dhi, kv, NULL));
-            clo = chi; dlo = dhi;
-#else
-            FM_ST(g2 + x, iw_hb7_v(c0, c1, cn, kv, dl ? &ls2 : NULL));
-            FM_ST(g3 + x, iw_hb7_v(d0, d1, dn, kv, NULL));
-            c0 = c1; d0 = d1;
-#endif
-            if (dl) FM_ST(lp + 2 * st + x, ls2);
-            a1 = an; b1 = bn; c1 = cn; d1 = dn;
-        }
-#undef HB7S
-#define SQ3(p, q) do { fm_vf u = FM_LD((p)-1), v = FM_LD(p), w = FM_LD((p)+1); \
-    FM_ST(q, FM_FMA(FM_FMA(FM_MUL(u, u), v, v), w, w)); } while (0)
-        for (int i = 0; dl && i < x; i += FM_VW) {
-            SQ3(a + i, lp + 3 * st + i); SQ3(b + i, lp + 4 * st + i);
-        }
-#undef SQ3
+    alignas(64) float cr[IWSSIM_STRIDE], sq[IWSSIM_STRIDE];
+    for (int i = 0; i < tw + 10; i++) {
+        float delta = rr[i] - dr[i];
+        cr[i] = rr[i] * dr[i]; sq[i] = delta * delta;
     }
+    const float *in[4] = {rr, dr, cr, sq};
+#ifdef __clang__
+#pragma clang loop unroll(full)
 #endif
-    for (; x < tw; x++) {
-        float s0 = 0, s1 = 0, s2 = 0, s3 = 0, l[5] = {0};
-        for (int j = -3; j <= 3; j++) {
-            float ra = rr[x + 5 + j], db = dr[x + 5 + j], df = ra - db;
-            float w = k[3 - (j < 0 ? -j : j)];
-            s0 += w * ra; s1 += w * db; s2 += w * ra * db; s3 += w * df * df;
-            if (dl && j >= -1 && j <= 1)
-                l[0] += ra, l[1] += db, l[2] += ra * db,
-                l[3] += ra * ra, l[4] += db * db;
+    for (int c = 0; c < 4; c++) {
+        const float *a = in[c] + 5;
+        float *restrict out = gh[c][gs];
+#ifdef __clang__
+#pragma clang loop unroll_count(2)
+#endif
+        for (int x = 0; x < tw; x++) {
+            float m = a[x - 1], v = a[x], n = a[x + 1];
+            float z = k[5] * v + (m + n) * k[4];
+            if (dl && c < 3) lp[c * st + x] = m + v + n;
+            if (dl && c < 2) lp[(c + 3) * st + x] = m * m + v * v + n * n;
+            for (int j = 2; j <= 5; j++)
+                z += k[5 - j] * (a[x - j] + a[x + j]);
+            out[x] = z;
         }
-        g0[x] = s0; g1[x] = s1; g2[x] = s2; g3[x] = s3;
-        for (int c = 0; dl && c < 5; c++) lp[c * st + x] = l[c];
     }
 }
 
@@ -1257,7 +1117,7 @@ static IW_NOINLINE void cov_row_parent2(
 
 static IW_NOINLINE void compute_cov_matrix(
     const iw_band_t *ref, int w, int h, const iw_band_t *ptmp, int ph,
-    double cov[10][10], ScratchBuffer *scratch) {
+    double cov[10][10], ScratchBuffer *scratch, bool precise) {
     bool up = ptmp != NULL;
     double t0[9] = {0}, tm[9] = {0}, tb[9] = {0}, pc[10] = {0}, is2 = 1;
     int y = 1;
@@ -1283,7 +1143,7 @@ static IW_NOINLINE void compute_cov_matrix(
 #else
     (void)scratch;
 #endif
-    for (; y + 1 < h - 1; y += 2) {
+    for (; !precise && y + 1 < h - 1; y += 2) {
         const iw_band_t *u0 = ref + (size_t)(y - 1) * w;
         const iw_band_t *u[4] = {u0, u0 + w, u0 + 2 * (size_t)w,
                                  u0 + 3 * (size_t)w};
@@ -1309,7 +1169,7 @@ static IW_NOINLINE void compute_cov_matrix(
         }
     }
 #define DL diff_row_lags_add
-    if (y < h - 1) {
+    for (; y < h - 1; y++) {
         const iw_band_t *u0 = ref + (size_t)(y - 1) * w;
         DL(u0, u0, w, 1, t0); DL(u0, u0 + w, w, 1, tm);
         DL(u0, u0 + 2 * (size_t)w, w, 1, tb);
@@ -1363,7 +1223,7 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
                               &ptmp, scratch))
         return false;
     double cov[10][10] = {0}, acc[3] = {0};
-    compute_cov_matrix(ref, w, h, ptmp, ph, cov, scratch);
+    compute_cov_matrix(ref, w, h, ptmp, ph, cov, scratch, false);
     Enlarge2Coeff *yc = NULL;
     if (up) {
         if (!(yc = scratch_alloc(scratch, (size_t)h * sizeof(*yc))))
@@ -1409,13 +1269,17 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
 #define LTR(rr, dr, yr) \
     load_tile_row_f16((rr), (dr), tw, (yr), ls_end, gh, ls_base, htmp, kf)
 #else
-    (void)kernel;
-    static const float hk7[4] = {
-        0.001341965f, 0.004076531f, 0.007940000f, 0.009915857f};
-    static const float vk7[4] = {
-        1.0f, 3.037728961f, 5.916690402f, 7.389056107f};
+    float hk[6], vk[6];
+    for (int i = 0; i <= 5; i++) {
+        hk[i] = kernel[i] * kernel[0];
+        vk[i] = kernel[i] / kernel[0];
+    }
     IwScaleP sp = {0};
     compute_ev_mp(cov, nf, sp.ev, sp.mp10);
+    if (FM_X86 && sp.ev[0] < sp.ev[1] * 1e-6f) {
+        compute_cov_matrix(ref, w, h, ptmp, ph, cov, scratch, true);
+        compute_ev_mp(cov, nf, sp.ev, sp.mp10);
+    }
 #if FM_X86
     for (int i = 0; i < 55; i++) sp.mpv[i] = FM_SET(sp.mp10[i]);
     for (int i = 0; i < nf; i++) sp.vev[i] = FM_SET(2.5f * sp.ev[i]);
@@ -1425,7 +1289,7 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
     for (int k = 0; k < 4; k++, p += st)
         cs[k] = p, g[k] = p + 4 * st, vv[k] = p + 8 * st, ss[k] = p + 12 * st;
 #define LTR(rr, dr, yr) \
-    load_tile_row_f32((rr), (dr), tw, (yr), ls_end, gh, ls_base, hk7)
+    load_tile_row_f32((rr), (dr), tw, (yr), ls_end, gh, ls_base, hk)
 #endif
     if (!up) memset(hp[0], 0, 2 * st * sizeof(iw_band_t));
     int ls_end = oh + 6, ystep = w >= 2048 ? 256 : oh;
@@ -1464,7 +1328,7 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
                                   inv_vs);
 #else
                 for (int c = 0; c < 4; c++)
-                    gauss7_vblur4_f32(gh[c][0], y, v[c], tw, vk7);
+                    gauss11_vblur_f32(gh[c], y, v[c], tw, 4, vk);
                 cs_row4_from_f32(v, cs, 4, tw);
 #endif
                 for (int k = 0; k < 4; k += 2) {
@@ -1513,15 +1377,8 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
                 iw_combine_tile2_f16(ss, g, vv, cs, 1, tw, ev, eh, m_max,
                                      emul_p, psh, nf, acc);
 #else
-                for (int c = 0; c < 4; c++) {
-                    const float *r[7];
-                    for (int i = 0; i < 7; i++) r[i] = gh[c][(y + 2 + i) & 15];
-                    for (int x = 0; x < tw; x++)
-                        v[c][0][x] = vk7[3] * r[3][x] +
-                                     vk7[2] * (r[2][x] + r[4][x]) +
-                                     vk7[1] * (r[1][x] + r[5][x]) +
-                                     r[0][x] + r[6][x];
-                }
+                for (int c = 0; c < 4; c++)
+                    gauss11_vblur_f32(gh[c], y, v[c], tw, 1, vk);
                 cs_row4_from_f32(v, cs, 1, tw);
                 for (int k = 0; k < 3; k++) a[k] = r0 + (size_t)k * w;
                 a[3] = a[2];
@@ -1538,264 +1395,6 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
     return true;
 }
 
-#if IW_FP16 || FM_X86
-#if FM_X86
-static inline fm_vi iw_luma(fm_vi r, fm_vi g, fm_vi b) {
-    fm_vi rg = FM_ISET(19595 | (19235 << 16));
-    fm_vi bg = FM_ISET(7471 | (19235 << 16));
-#define LUMA(U) FM_OP(srli_epi32)(FM_IADD(FM_ISET(256), FM_IADD( \
-    FM_OP(madd_epi16)(FM_OP(U)(r, g), rg), \
-    FM_OP(madd_epi16)(FM_OP(U)(b, g), bg))), 9)
-    return FM_OP(packs_epi32)(LUMA(unpacklo_epi16), LUMA(unpackhi_epi16));
-#undef LUMA
-}
-#endif
-static bool iw_luma_row_s16(const FmetricsImg *img, size_t y,
-                            int16_t *restrict dst) {
-    size_t w = img->width, x = 0;
-    const uint8_t *row = (const uint8_t *)img->data + y * img->stride;
-#if IW_FP16
-    if (fmetrics_is_linear(img)) {
-        f16x8 vr = vdupq_n_f16((f16)38.1225f), vg = vdupq_n_f16((f16)74.8425f);
-        f16x8 vb = vdupq_n_f16((f16)14.535f), rn = vdupq_n_f16((f16)(1.f/512));
-        f16x8 mn = vdupq_n_f16(0), mx = vdupq_n_f16(1);
-        for (; x + 8 <= w; x += 8) {
-            float32x4x3_t a = fmetrics_load4(row + x * 12);
-            float32x4x3_t b = fmetrics_load4(row + x * 12 + 48);
-            f16x8 c[3];
-            for (int i = 0; i < 3; i++)
-                c[i] = vcombine_f16(vcvt_f16_f32(a.val[i]),
-                                    vcvt_f16_f32(b.val[i]));
-            mn = vminq_f16(mn, vminq_f16(c[0], vminq_f16(c[1], c[2])));
-            mx = vmaxq_f16(mx, vmaxq_f16(c[0], vmaxq_f16(c[1], c[2])));
-            f16x8 l = vfmaq_f16(vfmaq_f16(rn, vr, iw_lin_srgb8_unit_f16(c[0])),
-                                vg, iw_lin_srgb8_unit_f16(c[1]));
-            vst1q_s16(dst + x, vcvtq_n_s16_f16(
-                vfmaq_f16(l, vb, iw_lin_srgb8_unit_f16(c[2])), 8));
-        }
-        if (__builtin_expect((float)vminvq_f16(mn) < 0 ||
-                             (float)vmaxvq_f16(mx) > 1, 0))
-            return false;
-        for (; x < w; x++) {
-            float rgb[3];
-            memcpy(rgb, row + x * 12, sizeof(rgb));
-            for (int c = 0; c < 3; c++)
-                if (rgb[c] < 0 || rgb[c] > 1) return false;
-            dst[x] = (int16_t)(fmetrics_sdr_luma(img, x, y) * 128.0 + 0.5);
-        }
-        return true;
-    }
-    uint16x4_t kr = vdup_n_u16(19595), kg = vdup_n_u16(38470);
-    uint16x4_t kb = vdup_n_u16(7471);
-#define L4(r, g, b) vrshrn_n_u32(vmlal_u16(vmlal_u16(vmull_u16(r, kr), g, kg),\
-                                           b, kb), 9)
-#define L8(o, h) do { \
-    u16x8 r = vmovl_u8(vget_##h##_u8(c.val[0])); \
-    u16x8 g = vmovl_u8(vget_##h##_u8(c.val[1])); \
-    u16x8 b = vmovl_u8(vget_##h##_u8(c.val[2])); \
-    vst1q_s16(dst + (o), vreinterpretq_s16_u16(vcombine_u16( \
-        L4(vget_low_u16(r), vget_low_u16(g), vget_low_u16(b)), \
-        L4(vget_high_u16(r), vget_high_u16(g), vget_high_u16(b))))); \
-} while (0)
-    for (; x + 16 <= w; x += 16) {
-        uint8x16x3_t c = vld3q_u8(row + x * 3);
-        L8(x, low); L8(x + 8, high);
-    }
-#undef L8
-#undef L4
-#elif FM_AVX2
-    __m128i sh = _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1,
-                               -1);
-#define LD4(o) _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + (o))), sh)
-#define MC(v) _mm256_cvtepu8_epi16(v)
-    for (; x + 18 <= w; x += 16) {
-        const uint8_t *p = row + x * 3;
-        if (y + 4 < img->height) __builtin_prefetch(p + 4 * img->stride, 0, 1);
-        __m128i a = LD4(0), b = LD4(12), c = LD4(24), d = LD4(36);
-        __m128i rg0 = _mm_unpacklo_epi32(a, b), rg1 = _mm_unpacklo_epi32(c, d);
-        I16_ST(dst + x, iw_luma(MC(_mm_unpacklo_epi64(rg0, rg1)),
-            MC(_mm_unpackhi_epi64(rg0, rg1)), MC(_mm_unpacklo_epi64(
-                _mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d)))));
-    }
-#undef MC
-#undef LD4
-#else
-#define M8(o) _mm_setr_epi16(p[o], p[o+3], p[o+6], p[o+9], p[o+12], p[o+15], \
-                            p[o+18], p[o+21])
-    for (; x + 8 <= w; x += 8) {
-        const uint8_t *p = row + x * 3;
-        I16_ST(dst + x, iw_luma(M8(0), M8(1), M8(2)));
-    }
-#undef M8
-#endif
-    for (const uint8_t *p = row + x * 3; x < w; x++, p += 3)
-        dst[x] = (int16_t)((19595u * p[0] + 38470u * p[1] + 7471u * p[2] +
-                            256u) >> 9);
-    return true;
-}
-
-#define B5S(a, b, c, d, e) \
-    ((int16_t)(((a) + 4 * ((b) + (d)) + 6 * (c) + (e) + 8) >> 4))
-#define EXPE(a, b, c) (((a) + 6 * (b) + (c) + 4) >> 3)
-#define EXPB(a, b) (((a) + (b) + 1) >> 1)
-
-static IW_NOINLINE bool reduce_and_laplacian_s16(
-    const FmetricsImg *img, const int16_t *g_in, int w, int h, iw_band_t *l_out,
-    int16_t *g_out, int ow, int oh, int scale, ScratchBuffer *scratch) {
-    size_t gs = (size_t)((w + 15) & ~15) + 16;
-    size_t rs = (size_t)((ow + 15) & ~15) + 16;
-    ScratchMark mark = scratch_mark(scratch);
-    int16_t *p = scratch_alloc(scratch, (5 * rs + (img ? 11 : 3) * gs) * 2);
-    if (!p) return false;
-    int16_t *rr[5], *er[3], *gr[8];
-    for (int i = 0; i < 5; i++, p += rs) rr[i] = p;
-    for (int i = 0; i < 3; i++, p += gs) er[i] = p;
-    for (int i = 0; img && i < 8; i++, p += gs) gr[i] = p;
-    float sc = ldexpf(1, scale - (IW_FP16 ? 11 : 7));
-#if IW_FP16
-    f16x8 vsc = vdupq_n_f16((f16)ldexpf(1, scale));
-#else
-    fm_vf vsc = FM_SET(sc);
-#endif
-    for (int j = 0, gl = 0, el = 0; j < oh; j++) {
-        size_t sp = reflect_index(j - 1, oh), sn = reflect_index(j + 1, oh);
-        for (int me = imax(imax((int)sp, j), (int)sn); el <= me; el++) {
-            size_t sy[5];
-            for (int ms = burt_sy(el, h, sy); gl <= ms; gl++) {
-                const int16_t *sr = img ? gr[gl & 7] : g_in + (size_t)gl * w;
-                if (img && !iw_luma_row_s16(img, (size_t)gl, gr[gl & 7])) {
-                    scratch_reset(scratch, mark); return false;
-                }
-                int16_t *ro = rr[gl % 5];
-                ro[0] = B5S(sr[2], sr[1], sr[0], sr[1], sr[2]);
-                int x = 1, se = 8;
-#if IW_FP16
-                if (ow >= 10 && w >= 32) {
-#define B5E(a, b) BINOM5_S16((a).val[0], (a).val[1], \
-    vextq_s16((a).val[0], (b).val[0], 1), \
-    vextq_s16((a).val[1], (b).val[1], 1), vextq_s16((a).val[0], (b).val[0], 2))
-                    int16x8x2_t cur = vld2q_s16(sr);
-                    for (; x + 16 <= ow - 1 && 2 * x + 46 <= w; x += 16) {
-                        int16x8x2_t m = vld2q_s16(sr + 2 * x + 14);
-                        int16x8x2_t nxt = vld2q_s16(sr + 2 * x + 30);
-                        vst1q_s16(ro + x, B5E(cur, m));
-                        vst1q_s16(ro + x + 8, B5E(m, nxt)); cur = nxt;
-                    }
-                    for (; x + 8 <= ow - 1 && 2 * x + 30 <= w; x += 8) {
-                        int16x8x2_t nxt = vld2q_s16(sr + 2 * x + 14);
-                        vst1q_s16(ro + x, B5E(cur, nxt)); cur = nxt;
-                    }
-#undef B5E
-                }
-#else
-                if (x + IW_I16W <= ow - 1 && 2 * x + 4 * IW_I16W - 2 <= w) {
-                    fm_vi ec, oc, en, on, e1, e2, o1;
-                    iw_deint16(sr, &ec, &oc);
-                    for (; x + IW_I16W <= ow - 1 &&
-                           2 * x + 4 * IW_I16W - 2 <= w; x += IW_I16W) {
-                        iw_deint16(sr + 2 * x + 2 * IW_I16W - 2, &en, &on);
-                        iw_sh12_16(ec, en, &e1, &e2);
-                        iw_sh12_16(oc, on, &o1, NULL);
-                        I16_ST(ro + x, BINOM5_X86(ec, oc, e1, o1, e2));
-                        ec = en; oc = on;
-                    }
-                }
-#endif
-                for (int b = 2 * x - 2; x < ow - 1; x++, b += 2)
-                    ro[x] = B5S(sr[b], sr[b + 1], sr[b + 2], sr[b + 3],
-                                sr[b + 4]);
-                static const int wt[5] = {1, 4, 6, 4, 1};
-                for (int k = 0; k < 5; k++)
-                    se += wt[k] * sr[reflect_index(2 * ow - 4 + k, w)];
-                ro[ow - 1] = (int16_t)(se >> 4);
-            }
-            int16_t *dr = g_out + (size_t)el * ow, *eh = er[el % 3];
-            const int16_t *r[5];
-            for (int k = 0; k < 5; k++) r[k] = rr[sy[k] % 5];
-            int x = 0;
-#if IW_FP16
-#define BV8(o) vst1q_s16(dr + (o), BINOM5_S16(vld1q_s16(r[0] + (o)), \
-    vld1q_s16(r[1] + (o)), vld1q_s16(r[2] + (o)), vld1q_s16(r[3] + (o)), \
-    vld1q_s16(r[4] + (o))))
-            for (; x + 16 <= ow; x += 16) { BV8(x); BV8(x + 8); }
-            for (; x + 8 <= ow; x += 8) BV8(x);
-#undef BV8
-#else
-            for (; x + IW_I16W <= ow; x += IW_I16W)
-                I16_ST(dr + x, BINOM5_X86(
-                    I16_LD(r[0] + x), I16_LD(r[1] + x), I16_LD(r[2] + x),
-                    I16_LD(r[3] + x), I16_LD(r[4] + x)));
-#endif
-            for (; x < ow; x++)
-                dr[x] = B5S(r[0][x], r[1][x], r[2][x], r[3][x], r[4][x]);
-            eh[0] = (int16_t)EXPE(dr[1], dr[0], dr[1]);
-            eh[1] = (int16_t)EXPB(dr[0], dr[1]);
-            x = 1;
-#if IW_FP16
-            for (; x + 8 <= ow - 1; x += 8) {
-                s16x8 vp = vld1q_s16(dr + x - 1), vc = vld1q_s16(dr + x);
-                s16x8 vn = vld1q_s16(dr + x + 1);
-                vst2q_s16(eh + 2 * x, ((int16x8x2_t){{
-                    EXPEV_S16(vp, vc, vn), vrhaddq_s16(vc, vn)}}));
-            }
-#else
-            for (; x + IW_I16W <= ow - 1; x += IW_I16W) {
-                fm_vi vp = I16_LD(dr + x - 1), vc = I16_LD(dr + x);
-                fm_vi vn = I16_LD(dr + x + 1);
-                iw_intst16(eh + 2 * x, EXPEV_X86(vp, vc, vn), I16_AVG(vc, vn));
-            }
-#endif
-            for (; x < ow - 1; x++)
-                eh[2 * x] = (int16_t)EXPE(dr[x - 1], dr[x], dr[x + 1]),
-                eh[2 * x + 1] = (int16_t)EXPB(dr[x], dr[x + 1]);
-            eh[2 * ow - 2] = (int16_t)EXPE(dr[ow - 2], dr[ow - 1], dr[ow - 2]);
-            if (w == 2 * ow) eh[w - 1] = (int16_t)EXPB(dr[ow - 1], dr[ow - 2]);
-        }
-        int y0 = 2 * j, x = 0;
-        iw_band_t *d0 = l_out + (size_t)y0 * w;
-        const int16_t *s0 = img ? gr[y0 & 7] : g_in + (size_t)y0 * w;
-        const int16_t *ep = er[sp % 3], *ec = er[j % 3], *en = er[sn % 3];
-        if (y0 + 1 < h) {
-            const int16_t *s1 = img ? gr[(y0 + 1) & 7] : s0 + w;
-#if IW_FP16
-#define SUBP8(o, M) do { \
-    s16x8 c = vld1q_s16(ec + (o)), nv = vld1q_s16(en + (o)); \
-    f16x8 f0 = vcvtq_n_f16_s16(vsubq_s16(vld1q_s16(s0 + (o)), \
-        EXPEV_S16(vld1q_s16(ep + (o)), c, nv)), 11); \
-    f16x8 f1 = vcvtq_n_f16_s16(vsubq_s16(vld1q_s16(s1 + (o)), \
-        vrhaddq_s16(c, nv)), 11); \
-    vst1q_f16(d0 + (o), M ? vmulq_f16(f0, vsc) : f0); \
-    vst1q_f16(d0 + w + (o), M ? vmulq_f16(f1, vsc) : f1); \
-} while (0)
-            if (!scale)
-                for (; x + 16 <= w; x += 16) { SUBP8(x, 0); SUBP8(x + 8, 0); }
-            else
-                for (; x + 16 <= w; x += 16) { SUBP8(x, 1); SUBP8(x + 8, 1); }
-            for (; x + 8 <= w; x += 8) SUBP8(x, 1);
-#undef SUBP8
-#else
-            for (; x + IW_I16W <= w; x += IW_I16W) {
-                fm_vi vc = I16_LD(ec + x), vn = I16_LD(en + x);
-                iw_st_i16_f32(d0 + x, I16_SUB(I16_LD(s0 + x),
-                    EXPEV_X86(I16_LD(ep + x), vc, vn)), vsc);
-                iw_st_i16_f32(d0 + w + x,
-                              I16_SUB(I16_LD(s1 + x), I16_AVG(vc, vn)), vsc);
-            }
-#endif
-            for (; x < w; x++)
-                d0[x] = (iw_band_t)((s0[x] - EXPE(ep[x], ec[x], en[x])) * sc),
-                d0[w + x] = (iw_band_t)((s1[x] - EXPB(ec[x], en[x])) * sc);
-        } else for (; x < w; x++)
-            d0[x] = (iw_band_t)((s0[x] - EXPE(ep[x], ec[x], en[x])) * sc);
-    }
-    scratch_reset(scratch, mark);
-    return true;
-}
-#undef B5S
-#undef EXPE
-#undef EXPB
-#endif
-
 static bool pyramid_build(const FmetricsImg *img, Pyr *pyr,
                           ScratchBuffer *scratch, bool hdr) {
     band_dimensions((int)img->width, (int)img->height, pyr->w, pyr->hgt);
@@ -1808,35 +1407,14 @@ static bool pyramid_build(const FmetricsImg *img, Pyr *pyr,
     ScratchMark mark = scratch_mark(scratch);
     size_t n1 = (size_t)pyr->w[1] * pyr->hgt[1];
     size_t n2 = (size_t)pyr->w[2] * pyr->hgt[2];
-#if IW_FP16 || FM_X86
-    if (!hdr && (IW_FP16 || !fmetrics_is_linear(img))) {
-        int16_t *g1 = scratch_alloc(scratch, n1 * 2);
-        int16_t *g2 = scratch_alloc(scratch, n2 * 2);
-        int16_t *gs[5] = {0, g1, g2, g1, g2};
-        bool ok = g1 && g2;
-        for (int s = 0; ok && s < 4; s++)
-            ok = reduce_and_laplacian_s16(
-                s ? NULL : img, gs[s], pyr->w[s], pyr->hgt[s], pyr->h[s],
-                gs[s + 1], pyr->w[s + 1], pyr->hgt[s + 1], s, scratch);
-        if (ok) {
-            size_t cn = (size_t)pyr->w[4] * pyr->hgt[4];
-            for (size_t i = 0; i < cn; i++)
-                pyr->coarsest.data[i] = g2[i] * 0.125f;
-            scratch_reset(scratch, mark);
-            return true;
-        }
-        scratch_reset(scratch, mark);
-    }
-#endif
     float *g1 = scratch_alloc(scratch, n1 * 4);
     float *g2 = scratch_alloc(scratch, n2 * 4);
     if (!g1 || !g2) return false;
     float *gs[5] = {0, g1, g2, g1, pyr->coarsest.data};
     for (int s = 0; s < 4; s++)
-        if (!reduce_and_laplacian_f32(s ? NULL : img, s ? false : hdr, gs[s],
-                                      pyr->w[s], pyr->hgt[s], pyr->h[s],
-                                      gs[s + 1], pyr->w[s + 1], pyr->hgt[s + 1],
-                                      scratch))
+        if (!reduce_and_laplacian(s ? NULL : img, hdr, gs[s], pyr->w[s],
+                pyr->hgt[s], pyr->h[s], gs[s + 1], pyr->w[s + 1],
+                pyr->hgt[s + 1], scratch))
             return false;
     scratch_reset(scratch, mark);
     return true;

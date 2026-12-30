@@ -48,6 +48,15 @@ def test_black_and_white(images):
     assert score == pytest.approx(fmetrics.ssimu2(black, white), rel=1e-6)
 
 
+@pytest.mark.parametrize(
+    "period,level,expected", [(25, 22, 0.252), (8, 128, 0.857)]
+)
+def test_iwssim_stripes(images, period, level, expected):
+    ref, _ = images
+    ref[:, np.arange(192) % period < period // 2] = level
+    assert fmetrics.iwssim(ref, level - ref) == pytest.approx(expected, abs=0.025)
+
+
 def test_distorted_images(images):
     reference, distorted = images
     scores = (

@@ -113,14 +113,6 @@ static inline void ssim_edge_1(float m1, float m2, float cr, float sq, float a,
     (a)[-i] = (a)[i]; (a)[(w) - 1 + i] = (a)[(w) - 1 - i]; \
     (b)[-i] = (b)[i]; (b)[(w) - 1 + i] = (b)[(w) - 1 - i]; }
 
-#if FM_X86 || FM_NEON
-#define MAP_ADD(K) do { if (err) { \
-    float *out = err + (size_t)q * w + x; \
-    float weight = (float)(wt[K] + wt[(K) + 3]); \
-    int n = imin(FM_VW, w - x); \
-    for (int i = 0; i < n; i++) out[i] += _v[i] * weight; \
-} } while (0)
-#endif
 #if FM_X86
 #if FM_AVX2
 #define FM_X(op) _mm256_##op
@@ -208,10 +200,12 @@ FINL void mq_x86_step(const void *const *r, const void *const *a,
                       const void *const *b, int x, int off, int mode,
                       bool tail, fm_vf tm, fm_vf acc[6], float *err, int w,
                       const double *wt) {
+    fm_vf map[4] = {0};
     fm_vf z = FM_ZERO(), c0 = FM_SET(9e-4f), m1[4], m2[4], cr[4], sq[4];
     vblur_q1_x86(r, off, m1); vblur_q1_x86(r, off + FM_VW, m2);
 #define AC(V, K, S) do { fm_vf _v = (V); if (tail) _v = FM_AND(_v, tm); \
-    MAP_ADD(K); \
+    fm_vf k = FM_SET((float)(wt[K] + wt[(K) + 3])); \
+    map[q] = FM_FMA(map[q], _v, k); \
     fm_vf _v2 = FM_MUL(_v, _v); if (S) acc[K] = FM_ADD(acc[K], _v); \
     acc[(K) + 3] = FM_FMA(acc[(K) + 3], _v2, _v2); } while (0)
     if (mode) for (int q = 0; q < 4; q++) {
@@ -233,6 +227,11 @@ FINL void mq_x86_step(const void *const *r, const void *const *a,
         }
     }
 #undef AC
+    if (err) for (int i = 0; i < 4; i++) {
+        float *o = err + (size_t)i * w + x;
+        int n = tail ? w - x : FM_VW;
+        for (int j = 0; j < n; j++) o[j] += map[i][j];
+    }
 }
 FINL void mq_x86_core(const void *const *r, const void *const *a,
                       const void *const *b, int w, double sum[6], int mode,
@@ -248,8 +247,9 @@ FINL void mq_x86_core(const void *const *r, const void *const *a,
     for (int i = 0; i < 6; i++) sum[i] += fm_hsum(acc[i]);
 }
 #define DEF_MQ_X86(M) FNOI void mq_x86_m##M(const void *const *r, \
-    const void *const *a, const void *const *b, int w, double sum[6]) \
-    { mq_x86_core(r, a, b, w, sum, M, NULL, NULL); }
+    const void *const *a, const void *const *b, int w, double sum[6], \
+    float *err, const double *wt) \
+    { mq_x86_core(r, a, b, w, sum, M, err, wt); }
 DEF_MQ_X86(0) DEF_MQ_X86(1) DEF_MQ_X86(2) DEF_MQ_X86(3)
 #undef DEF_MQ_X86
 #endif
@@ -313,7 +313,11 @@ FINL void mp_f32_core(const void *const *r, const void *const *a,
         vblur4_p2(r, off, k03, k4, m1, m2);
 #define A4(v, k) do { vf4 _v = (v); if (__builtin_expect(tail, 0)) \
     _v = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(_v), tm)); \
-    MAP_ADD(k); \
+    if (err) { \
+        float *out = err + (size_t)q * w + x; \
+        float weight = (float)(wt[k] + wt[(k) + 3]); \
+        for (int i = 0; i < imin(4, w - x); i++) out[i] += _v[i] * weight; \
+    } \
     vf4 _v2 = vmulq_f32(_v, _v); acc[k] = vaddq_f32(acc[k], _v); \
     acc[(k) + 3] = vfmaq_f32(acc[(k) + 3], _v2, _v2); } while (0)
         if (edge) for (int q = 0; q < 2; q++) {
@@ -670,12 +674,10 @@ static void measure_quad(Scale *s, int y) {
 #endif
 #if FM_X86
         int m = s->level && p->mode == 2 ? 3 : p->mode;
-        if (s->error)
-            mq_x86_core(rp, ap, bp, s->w, p->sum, m,
-                s->error + (size_t)y * s->w,
-                weight + c * 36 + s->level * 6);
-        else (m == 2 ? mq_x86_m2 : m == 0 ? mq_x86_m0 :
-              m == 1 ? mq_x86_m1 : mq_x86_m3)(rp, ap, bp, s->w, p->sum);
+        (m == 2 ? mq_x86_m2 : m == 0 ? mq_x86_m0 :
+         m == 1 ? mq_x86_m1 : mq_x86_m3)(rp, ap, bp, s->w, p->sum,
+            s->error ? s->error + (size_t)y * s->w : NULL,
+            weight + c * 36 + s->level * 6);
 #else
         for (int q = 0; q < 4; q += 2) {
             if (s->error) mp_f32_core(rp + q, ap + q, bp + q,

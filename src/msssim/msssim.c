@@ -46,30 +46,12 @@ typedef struct Scale {
     struct Scale *next;
 } Scale;
 
-static const float LUMA_K[3] = { 0.299f, 0.587f, 0.114f };
-
 static inline size_t scale_size(size_t s) {
     return ((RING_H + 1) * s + 24) * 4 * sizeof(float) + 63;
 }
 
 static inline float *ring_row(const Scale *sc, int y) {
     return sc->ring + (size_t)(iclip(y, 0, sc->h - 1) % RING_H) * sc->s * 4;
-}
-
-static inline bool f32_luma_px(const uint8_t *src, float *out) {
-    float p[3];
-    memcpy(p, src, sizeof(p));
-    float y = 0.0f;
-    for (int c = 0; c < 3; c++) {
-        uint32_t bits;
-        memcpy(&bits, p + c, 4);
-        if ((bits & 0x7f800000u) == 0x7f800000u) return false;
-        const float a = fabsf(p[c]);
-        y += LUMA_K[c] * copysignf(a <= 0.0031308f ? 12.92f * a :
-            1.055f * powf(a, 1.0f / 2.4f) - 0.055f, p[c]);
-    }
-    *out = y;
-    return true;
 }
 
 static const float HK[5] = {
@@ -81,30 +63,6 @@ static const float VK[5] = {
 static inline void pad_row(float *r, int w) {
     for (int x = -8; x < 0; x++) r[x] = r[0];
     for (int x = 0; x < 16; x++) r[w + x] = r[w - 1];
-}
-static bool luma_row_f32(const FmetricsImg *img, size_t y, float *dst) {
-    const uint8_t *fr = (const uint8_t *)img->data + y * img->stride;
-    size_t x = 0;
-#if FM_NEON
-    uint32x4_t peak = {0};
-    for (; x + 4 <= img->width; x += 4) {
-        float32x4x3_t rgb = fmetrics_load4(fr + x * 12);
-        fm_vf l = FM_ZERO();
-        for (int c = 0; c < 3; c++) {
-            fm_vf v = rgb.val[c], a = vabsq_f32(v);
-            peak = vmaxq_u32(peak, vreinterpretq_u32_f32(a));
-            fm_vf g = fmetrics_pow4_pos(a, 1.0f / 2.4f);
-            g = vbslq_f32(vcleq_f32(a, FM_SET(0.0031308f)), a * 12.92f,
-                          g * 1.055f - FM_SET(0.055f));
-            l = vfmaq_n_f32(l, vbslq_f32(vcltzq_f32(v), -g, g), LUMA_K[c]);
-        }
-        FM_ST(dst + x, l);
-    }
-    if (vmaxvq_u32(peak) >= 0x7f800000u) return false;
-#endif
-    for (; x < img->width; x++)
-        if (!f32_luma_px(fr + x * 12, dst + x)) return false;
-    return true;
 }
 #if FM_X86 || FM_NEON
 #define FINLINE static inline __attribute__((always_inline))
@@ -327,12 +285,10 @@ FmetricsErr fmetrics_msssim_cmp(FmetricsWorkspace *const ws,
     for (uint32_t y = 0; y < ref->height; y++) {
         float *out[2] = { sc[0].row[0][y & 1], sc[0].row[1][y & 1] };
         for (int i = 0; i < 2; i++) {
-            if (!hdr && fmetrics_is_linear(im[i])) {
-                if (!luma_row_f32(im[i], y, out[i]))
-                    return FMETRICS_ERR_INVALID_ARGUMENT;
-            } else fmetrics_luma_row(im[i], y, out[i], 1.0f / 255.0f, hdr);
+            if (!fmetrics_luma_row(im[i], y, out[i], 1.0f / 255.0f, hdr))
+                return FMETRICS_ERR_INVALID_ARGUMENT;
+            pad_row(out[i], sc[0].w);
         }
-        for (int i = 0; i < 2; i++) pad_row(out[i], sc[0].w);
         push_scale(&sc[0]);
     }
     static const double W[5] = { 0.0448, 0.2856, 0.3001, 0.2363, 0.1333 };

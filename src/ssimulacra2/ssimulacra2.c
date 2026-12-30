@@ -131,6 +131,10 @@ static inline fm_vf ds_x86(fm_vf s0, fm_vf s1, fm_vf sc) {
                          _mm_shuffle_ps(s0, s1, 0xdd)), sc);
 }
 #endif
+static inline bool negative_rgb(fm_vf r, fm_vf g, fm_vf b) {
+    fm_vf v = FM_MIN(r, FM_MIN(g, b));
+    return __builtin_expect(FM_X(movemask_ps)(FM_CAST_IF(v < FM_ZERO())), 0);
+}
 static inline fm_vf dot3_x86(fm_vf r, fm_vf g, fm_vf b, float cr, float cg,
                              float cb) {
     return FM_FMA(FM_FMA(FM_FMA(FM_SET(0.0037930734f), b, FM_SET(cb)),
@@ -708,8 +712,7 @@ static void xyb_row_f32(const float *r, const float *g, const float *b,
     fm_vf one = FM_SET(1.0f), ysh = FM_SET(s->y_shift);
     for (; x + FM_VW <= w; x += FM_VW) {
         fm_vf vr = FM_LD(r + x), vg = FM_LD(g + x), vb = FM_LD(b + x);
-        if (__builtin_expect(FM_X(movemask_ps)(
-                FM_MIN(vr, FM_MIN(vg, vb))), 0)) break;
+        if (negative_rgb(vr, vg, vb)) break;
         fm_vf m = dot3_x86(vr, vg, vb, 0.265f, 0.657f, 0.078f);
         fm_vf c = root_pos_x86(m), u = FM_MUL(FM_MUL(FM_SET(0.035f),
             FM_SUB(vr, vg)), FM_RCP0(m)), u2 = FM_MUL(u, u);
@@ -832,8 +835,7 @@ FINL bool load_row_x86(const uint8_t *rp, float *op, float *df, int wm, int nw,
             const uint8_t *p = rp + (size_t)(i + h * FM_VW) * st;
             if (lin) {
                 load_rgb_f32_x86(p, &v[h][0], &v[h][1], &v[h][2]);
-                if (__builtin_expect(FM_X(movemask_ps)(FM_MIN(v[h][0],
-                        FM_MIN(v[h][1], v[h][2]))), 0)) return false;
+                if (negative_rgb(v[h][0], v[h][1], v[h][2])) return false;
             } else load_rgb_u8_x86(p, &v[h][0], &v[h][1], &v[h][2], h);
             FM_ST(op + i + h * FM_VW,
                   xyb_y_x86(v[h][0], v[h][1], v[h][2], vysh));
@@ -962,8 +964,9 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
     FmetricsErr err;
     bool sdr = S2_FP16;
     bool *check = S2_FP16 ? &sdr : NULL;
-    if ((err = fmetrics_validate_limit(ref, 0x7e800000u, check)) ||
-        (err = fmetrics_validate_limit(dist, 0x7e800000u, check))) return err;
+    if ((err = fmetrics_validate_limit(ref, 0x7e800000u, check, NULL)) ||
+        (err = fmetrics_validate_limit(dist, 0x7e800000u, check, NULL)))
+        return err;
     int w = (int)ref->width, h = (int)ref->height;
     if ((size_t)w > (SIZE_MAX - 65536) / 2560 ||
         (map && (size_t)w * h > (SIZE_MAX - (size_t)w * 2560 - 65536) / 8))
@@ -975,6 +978,7 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
         return FMETRICS_OK;
     }
     float y_shift = est_y_shift(ref);
+    if (sdr && fabsf(est_y_shift(dist) - y_shift) > 0.125f) sdr = false;
     Scale scales[5] = {0}; size_t size = 0;
     setup_scales(scales, w, h, sdr, y_shift, map != NULL, NULL, &size);
     if (!workspace_reserve(ws, size)) return FMETRICS_ERR_OUT_OF_MEMORY;

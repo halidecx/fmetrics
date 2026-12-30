@@ -57,6 +57,22 @@ def test_iwssim_stripes(images, period, level, expected):
     assert fmetrics.iwssim(ref, level - ref) == pytest.approx(expected, abs=0.025)
 
 
+def test_ssimu2_signed_zero():
+    ref = np.full((16, 16, 3), 0.015, dtype=np.float32)
+    dist = np.full_like(ref, 0.783)
+    ref[0, 0, 0] = 0.0
+    score = fmetrics.ssimu2(ref, dist)
+    ref[0, 0, 0] = -0.0
+    assert score == fmetrics.ssimu2(ref, dist) == pytest.approx(49.78, abs=0.03)
+
+
+def test_butteraugli_high_intensity():
+    ref = np.zeros((32, 32, 3), dtype=np.uint8)
+    ref[::2, 1::2] = ref[1::2, ::2] = 255
+    score = fmetrics.butteraugli(ref, 255 - ref, intensity_target=1e9)
+    assert score == pytest.approx(560.8, abs=0.3)
+
+
 def test_distorted_images(images):
     reference, distorted = images
     scores = (

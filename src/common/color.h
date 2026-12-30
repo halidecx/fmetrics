@@ -49,9 +49,10 @@ static inline FmetricsErr fmetrics_rgb_layout(const FmetricsImg *img) {
 
 static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
                                                   uint32_t limit,
-                                                  bool *sdr) {
+                                                  bool *sdr, float *peak_out) {
     FmetricsErr err = fmetrics_rgb_layout(img);
     if (err || !fmetrics_is_linear(img)) return err;
+    uint32_t high = 0, raw_max = 0;
     for (uint32_t y = 0; y < img->height; y++) {
         const uint8_t *row = (const uint8_t *)img->data +
             (size_t)y * img->stride;
@@ -72,27 +73,30 @@ static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
             if (sdr) raw = vmaxq_u32(raw, v);
             peak = vmaxq_u32(peak, vshlq_n_u32(v, 1));
         }
-        if (sdr && vmaxvq_u32(raw) > 0x3f800000u) *sdr = false;
-        if ((vmaxvq_u32(peak) >> 1) >= limit)
-            return FMETRICS_ERR_INVALID_ARGUMENT;
+        uint32_t max_abs = vmaxvq_u32(peak) >> 1;
+        if (max_abs > high) high = max_abs;
+        if (sdr && vmaxvq_u32(raw) > raw_max) raw_max = vmaxvq_u32(raw);
 #endif
         for (; x < n; x++) {
             uint32_t bits;
             memcpy(&bits, row + x * sizeof(float), sizeof(bits));
-            if (sdr && bits > 0x3f800000u) *sdr = false;
-            if ((bits & 0x7fffffffu) >= limit)
-                return FMETRICS_ERR_INVALID_ARGUMENT;
+            if (sdr && bits > raw_max) raw_max = bits;
+            bits &= 0x7fffffffu;
+            if (bits > high) high = bits;
         }
+        if (high >= limit) return FMETRICS_ERR_INVALID_ARGUMENT;
+    }
+    if (sdr && (high > 0x3f800000u || raw_max > 0x80000000u)) *sdr = false;
+    if (peak_out) {
+        float v;
+        memcpy(&v, &high, sizeof(v));
+        *peak_out = fmaxf(*peak_out, v);
     }
     return FMETRICS_OK;
 }
 
 static inline FmetricsErr fmetrics_validate_rgb(const FmetricsImg *img) {
-    return fmetrics_validate_limit(img, 0x7f800000u, NULL);
-}
-
-static inline FmetricsErr fmetrics_validate_rgb_sum4(const FmetricsImg *img) {
-    return fmetrics_validate_limit(img, 0x7e800000u, NULL);
+    return fmetrics_validate_limit(img, 0x7f800000u, NULL, NULL);
 }
 
 static inline bool fmetrics_same_pixels(const FmetricsImg *a,

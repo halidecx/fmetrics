@@ -1544,13 +1544,13 @@ static void add_sup2(const ImageF *R src, float w, ImageF *R dst) {
     }
 }
 static bool butter_diffmap(const Image3F *r0, const Image3F *r1, float it,
-                           ImageF *dm, ScratchBuffer *s) {
+                           ImageF *dm, ScratchBuffer *s, bool simd) {
     ScratchMark mark = scratch_mark(s);
     size_t x = r0->c[0].x, y = r0->c[0].y;
     if (x < 8 || y < 8) { memset(dm->p, 0, x * y * sizeof(float)); return 1; }
     bool ok;
 #ifdef BA_SIMD
-    if (x >= 32 && y >= 32) {
+    if (simd && x >= 32 && y >= 32) {
         Psycho p0 = {0}, p1 = {0};
         ok = compute_psycho(r0, NULL, NULL, it, &p0, s) &&
              compute_psycho(r1, NULL, NULL, it, &p1, s) &&
@@ -1570,7 +1570,7 @@ static bool butter_diffmap(const Image3F *r0, const Image3F *r1, float it,
         Image3F s0 = {0}, s1 = {0}; ImageF sub = {0};
         ok = subsample2(r0, &s0, s) && subsample2(r1, &s1, s) &&
              img_alloc(&sub, xs, ys, s) &&
-             butter_diffmap(&s0, &s1, it, &sub, s);
+             butter_diffmap(&s0, &s1, it, &sub, s, simd);
         if (ok) add_sup2(&sub, 0.5f, dm);
         scratch_reset(s, mark);
         if (!ok) return 0;
@@ -1619,8 +1619,9 @@ static FmetricsErr butteraugli_cmp(FmetricsWorkspace *ws,
     if (!ref || !dst || !o || !result || !ref->data || !dst->data || !ws)
         return FMETRICS_ERR_INVALID_ARGUMENT;
     FmetricsErr e;
-    if ((e = fmetrics_validate_rgb_sum4(ref)) ||
-        (e = fmetrics_validate_rgb_sum4(dst))) return e;
+    float peak = 1;
+    if ((e = fmetrics_validate_limit(ref, 0x7e800000u, NULL, &peak)) ||
+        (e = fmetrics_validate_limit(dst, 0x7e800000u, NULL, &peak))) return e;
     if (ref->width != dst->width || ref->height != dst->height)
         return FMETRICS_ERR_DIMENSION_MISMATCH;
     uint32_t bits; memcpy(&bits, &o->intensity_target, sizeof(bits));
@@ -1628,7 +1629,9 @@ static FmetricsErr butteraugli_cmp(FmetricsWorkspace *ws,
     size_t w = ref->width, h = ref->height, pixel = 116, row = 304;
     size_t base = 65536;
 #ifdef BA_SIMD
-    if (w >= 32 && h >= 32)
+    bool simd = w >= 32 && h >= 32 &&
+        (sizeof(pt) == 4 || (double)peak * o->intensity_target <= 65504);
+    if (simd)
         pixel = sizeof(pt) == 2 ? 48 : 76, row = 1480, base = 262144;
 #endif
     if (w + 64 > (SIZE_MAX - base) / row) return FMETRICS_ERR_OUT_OF_MEMORY;
@@ -1638,7 +1641,7 @@ static FmetricsErr butteraugli_cmp(FmetricsWorkspace *ws,
         return FMETRICS_ERR_OUT_OF_MEMORY;
     ScratchBuffer *s = &ws->scratch; ImageF dm = {0};
 #ifdef BA_SIMD
-    if (w >= 32 && h >= 32) {
+    if (simd) {
         size_t xs = (w + 1) / 2, ys = (h + 1) / 2;
         Image3F s0 = {0}, s1 = {0}; ImageF sub = {0}; Psycho p0 = {0}, p1 = {0};
         if (!img_alloc(&dm, w, h, s) || !img3_alloc(&s0, xs, ys, s) ||
@@ -1649,7 +1652,8 @@ static FmetricsErr butteraugli_cmp(FmetricsWorkspace *ws,
                   compute_psycho(NULL, dst, &s1, o->intensity_target, &p1, s) &&
                   diffmap_psycho(&p0, &p1, &dm, s);
         scratch_reset(s, mark);
-        if (!ok || !butter_diffmap(&s0, &s1, o->intensity_target, &sub, s))
+        if (!ok || !butter_diffmap(&s0, &s1, o->intensity_target,
+                                   &sub, s, true))
             return FMETRICS_ERR_OUT_OF_MEMORY;
         add_sup2(&sub, 0.5f, &dm);
     } else
@@ -1658,7 +1662,7 @@ static FmetricsErr butteraugli_cmp(FmetricsWorkspace *ws,
         Image3F r = {0}, d = {0};
         if (!load_rgb(ref, &r, s) || !load_rgb(dst, &d, s) ||
             !img_alloc(&dm, w, h, s) ||
-            !butter_diffmap(&r, &d, o->intensity_target, &dm, s))
+            !butter_diffmap(&r, &d, o->intensity_target, &dm, s, false))
             return FMETRICS_ERR_OUT_OF_MEMORY;
     }
     double val = pnorm_score(&dm, o->pnorm);

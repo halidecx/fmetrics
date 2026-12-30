@@ -307,18 +307,31 @@ static void hblur4_9(const float *restrict a, const float *restrict b,
         for (int c = 0; c < 4; c++) dst[c * s + x] = v[c];
     }
 }
+static inline float vertical(const float *const *r, int x) {
+    return K[0] * r[4][x] + K[1] * (r[3][x] + r[5][x]) +
+           K[2] * (r[2][x] + r[6][x]) + K[3] * (r[1][x] + r[7][x]) +
+           K[4] * (r[0][x] + r[8][x]);
+}
 static void vblur(Scale *sc, int oy, int ny) {
     const float *rr[12];
     for (int k = 0; k < ny + 8; k++) rr[k] = ring_row(sc, oy + k - 4);
     double sum = 0.0;
-    for (int i = 0; i < ny; i++) for (int x = 0; x < sc->w; x++) {
-        float v[4] = { 0, 0, 0, 0 };
-        for (int c = 0; c < 4; c++) for (int k = 0; k < 9; k++)
-            v[c] += K[k < 4 ? 4 - k : k - 4] * rr[i + k][c * sc->s + x];
-        const float m12 = v[0] * v[1], md = v[0] - v[1], md2 = md * md;
-        const float cn = 2.0f * (v[2] - m12) + 0.0009f;
-        const float cd = cn + (v[3] - md2), ln = 2.0f * m12 + 0.0001f;
-        sum += sc->last ? (ln * cn) / ((ln + md2) * cd) : cn / cd;
+    for (int i = 0; i < ny; i++) {
+#if defined(__clang__) && defined(__AVX2__)
+#pragma clang loop vectorize_width(8)
+#elif defined(__clang__) && defined(__x86_64__)
+#pragma clang loop vectorize_width(4)
+#endif
+        for (int x = 0; x < sc->w; x++) {
+            const float *const *r = rr + i;
+            const int s = sc->s;
+            float v[4] = {vertical(r, x), vertical(r, x + s),
+                          vertical(r, x + 2 * s), vertical(r, x + 3 * s)};
+            const float m12 = v[0] * v[1], md = v[0] - v[1], md2 = md * md;
+            const float cn = 2.0f * (v[2] - m12) + 0.0009f;
+            const float cd = cn + (v[3] - md2), ln = 2 * m12 + 0.0001f;
+            sum += sc->last ? (ln * cn) / ((ln + md2) * cd) : cn / cd;
+        }
     }
     sc->sum += sum;
 }
@@ -368,6 +381,12 @@ FmetricsErr fmetrics_msssim_cmp(FmetricsWorkspace *const ws,
     if (!ws || (hdr && (fmetrics_validate_rgb(ref) != FMETRICS_OK ||
                         fmetrics_validate_rgb(dst) != FMETRICS_OK)))
         return FMETRICS_ERR_INVALID_ARGUMENT;
+    if (fmetrics_same_pixels(ref, dst)) {
+        if (!hdr && fmetrics_validate_rgb(ref) != FMETRICS_OK)
+            return FMETRICS_ERR_INVALID_ARGUMENT;
+        *res = 1;
+        return FMETRICS_OK;
+    }
     if ((size_t)ref->width > (SIZE_MAX - 16384) / 512)
         return FMETRICS_ERR_OUT_OF_MEMORY;
     Scale sc[5] = {0};
@@ -381,10 +400,14 @@ FmetricsErr fmetrics_msssim_cmp(FmetricsWorkspace *const ws,
         sz += ((size_t)(RING_H + 1) * (size_t)s + 24) * 4 * sizeof(pix_t) + 320;
         sw = (sw + 1) >> 1; sh = (sh + 1) >> 1;
     } while (!sc[n++].last);
+#if USE_FP16_NEON
     const size_t fsz = (size_t)(sc[0].s + 16) * sizeof(float);
     float *ftmp;
     if (!workspace_reserve(ws, sz + fsz) ||
         !(ftmp = scratch_alloc(&ws->scratch, fsz)))
+#else
+    if (!workspace_reserve(ws, sz))
+#endif
         return FMETRICS_ERR_OUT_OF_MEMORY;
     for (int j = 0; j < n; j++) {
         const size_t s = (size_t)sc[j].s;
@@ -407,11 +430,16 @@ FmetricsErr fmetrics_msssim_cmp(FmetricsWorkspace *const ws,
             if (!hdr && fmetrics_is_linear(im[i])) {
                 if (!luma_row_f32(im[i], y, out[i]))
                     return FMETRICS_ERR_INVALID_ARGUMENT;
-            } else {
+            }
+#if !USE_FP16_NEON
+            else fmetrics_luma_row(im[i], y, out[i], 1.0f / 255.0f, hdr);
+#else
+            else {
                 fmetrics_luma_row(im[i], y, ftmp, 1.0f / 255.0f, hdr);
                 for (size_t x = 0; x < im[i]->width; x++)
                     out[i][x] = (pix_t)(ftmp[x] - LUMA_BIAS);
             }
+#endif
         }
         for (int i = 0; i < 2; i++) pad_row(out[i], sc[0].w);
         push_scale(&sc[0]);

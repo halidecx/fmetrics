@@ -997,12 +997,15 @@ static bool diffmap_psycho_h(const PsychoH *p0, const PsychoH *p1, ImageF *dm,
 }
 #endif
 
-static bool blur_f32(const float *src, float *dst, size_t w, size_t h,
-                     const BlurKernel *g, bool mirror, ScratchBuffer *s) {
+AINLINE bool blur_f32(const float *src, float *dst, size_t w, size_t h,
+                      const BlurKernel *g, bool mirror, ScratchBuffer *s) {
     ScratchMark mark = scratch_mark(s);
     size_t st = align8(w), diff = (size_t)g->diff, len = (size_t)g->len, hd = 0;
     float *ring = scratch_alloc(s, len * st * sizeof(float));
     if (!ring) return false;
+    float weight = 0;
+    for (size_t j = 0; j < len; j++) weight += g->k[j];
+    float scale = mirror ? g->scale : 1.0f / weight;
 #define BRANGE(i, n, lo, hi) \
     int lo = mirror || (i) >= diff ? (int)(i) - g->diff : 0; \
     int hi = mirror ? (int)(i) + g->diff : (int)minz((i) + diff, (n) - 1)
@@ -1010,7 +1013,15 @@ static bool blur_f32(const float *src, float *dst, size_t w, size_t h,
         for (size_t need = minz(y + diff + 1, h); hd < need; hd++) {
             const float *r = src + hd * w;
             float *hr = ring + (hd % len) * st;
+            size_t end = w > diff ? w - diff : 0;
+            for (size_t x = diff; x < end; x++) {
+                float sum = r[x];
+                for (size_t j = 1; j <= diff; j++)
+                    sum += (r[x - j] + r[x + j]) * g->k[diff + j];
+                hr[x] = sum * scale;
+            }
             for (size_t x = 0; x < w; x++) {
+                if (x == diff && x < end) x = end;
                 BRANGE(x, w, x0, x1);
                 float sum = 0.0f, wt = 0.0f;
                 for (int j = x0; j <= x1; j++) {

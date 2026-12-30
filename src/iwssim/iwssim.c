@@ -92,9 +92,12 @@ static inline void ls_px(float sx, float sy, float sxy, float sx2, float sy2,
     *go = g; *vo = vv;
 }
 
-static inline float ss_quad(const float v[10], const float *restrict mp,
-                            int nf) {
+static inline IW_AINLINE float ss_quad(const float v[10],
+                                       const float *restrict mp, int nf) {
     float ss = 0;
+#if defined(__clang__) && !IW_FP16
+#pragma clang loop unroll(full)
+#endif
     for (int i = 0, k = 0; i < nf; i++) {
         float t = mp[k++] * v[i];
         for (int j = i + 1; j < nf; j++, k++) t += mp[k] * v[j];
@@ -173,13 +176,14 @@ static IW_NOINLINE bool reduce_and_laplacian_f32(
                 dr[x] = K[2] * rr[sy[2] % 5][x] +
                         K[1] * (rr[sy[1] % 5][x] + rr[sy[3] % 5][x]) +
                         K[0] * (rr[sy[0] % 5][x] + rr[sy[4] % 5][x]);
-            for (int x = 0; x < w; x++) {
-                float s = 0;
-                for (int k = 0; k < 5; k++)
-                    if (!((x + k - 2) & 1))
-                        s += K[k] * dr[reflect_index((x + k - 2) >> 1, ow)];
-                eh[x] = s;
+            eh[0] = K[2] * dr[0] + 2 * K[0] * dr[1];
+            eh[1] = K[1] * (dr[0] + dr[1]);
+            for (int x = 1; x < ow - 1; x++) {
+                eh[2 * x] = K[2] * dr[x] + K[0] * (dr[x - 1] + dr[x + 1]);
+                eh[2 * x + 1] = K[1] * (dr[x] + dr[x + 1]);
             }
+            eh[2 * ow - 2] = K[2] * dr[ow - 1] + 2 * K[0] * dr[ow - 2];
+            if (w == 2 * ow) eh[w - 1] = K[1] * (dr[ow - 1] + dr[ow - 2]);
         }
         int y0 = 2 * j;
         const float *ep = er[sp % 3], *ec = er[j % 3], *en = er[sn % 3];
@@ -1275,16 +1279,39 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
         scratch_reset(scratch, m);
     }
     double cov[10][10] = {0}, acc[3] = {0};
-    for (int y = 1; y < h - 1; y++) {
-        const float *r0 = ref + (size_t)(y - 1) * (size_t)w, *p0 = 0, *p1 = 0;
-        float pw = up ? parent_row_f32(ptmp, w, ph, y, 1, &p0, &p1) : 0;
+    for (int r = 0; r < 9; r++) for (int k = r; k < 9; k++) {
+        const float *a = ref + (size_t)(r / 3) * w + r % 3;
+        const float *b = ref + (size_t)(k / 3) * w + k % 3;
+        double sum = 0;
+        if (r % 3 && k % 3) {
+            sum = cov[r - 1][k - 1];
+            for (int y = 0; y < h - 2; y++) {
+                ptrdiff_t j = (ptrdiff_t)y * w - 1, i = j + w - 2;
+                sum += (double)a[i] * b[i] - (double)a[j] * b[j];
+            }
+        } else if (r >= 3) {
+            sum = cov[r - 3][k - 3];
+            size_t last = (size_t)(h - 3) * w;
+            for (int x = 0; x < w - 2; x++)
+                sum += (double)a[last + x] * b[last + x] -
+                       (double)a[x - w] * b[x - w];
+        } else {
+            for (int y = 0; y < h - 2; y++) {
+                size_t off = (size_t)y * w;
+                for (int x = 0; x < w - 2; x++)
+                    sum += (double)a[off + x] * b[off + x];
+            }
+        }
+        cov[r][k] = sum;
+    }
+    if (up) for (int y = 1; y < h - 1; y++) {
+        const float *r0 = ref + (size_t)(y - 1) * w, *p0, *p1;
+        float pw = parent_row_f32(ptmp, w, ph, y, 1, &p0, &p1);
         for (int c = 0; c < w - 2; c++) {
-            double v[10];
+            double v = p0[c] + pw * (p1[c] - p0[c]);
             for (int i = 0; i < 9; i++)
-                v[i] = r0[(size_t)(i / 3) * (size_t)w + c + (i % 3)];
-            v[9] = up ? p0[c] + pw * (p1[c] - p0[c]) : 0;
-            for (int r = 0; r < nf; r++)
-                for (int k = r; k < nf; k++) cov[r][k] += v[r] * v[k];
+                cov[i][9] += v * r0[(size_t)(i / 3) * w + c + i % 3];
+            cov[9][9] += v * v;
         }
     }
     double inv_n = 1.0 / ((double)(w - 2) * (h - 2));
@@ -1325,6 +1352,11 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
             const float *p1 = 0;
             float pw = up ? parent_row_f32(ptmp, w, ph, ry, tx + 5, &p0, &p1)
                           : 0;
+#if defined(__clang__) && defined(__AVX2__)
+#pragma clang loop vectorize_width(8)
+#elif defined(__clang__) && defined(__x86_64__)
+#pragma clang loop vectorize_width(4)
+#endif
             for (int x = 0; x < tw; x++) {
                 float u1 = v[0][x], u2 = v[1][x], ls[5], sv[10], g, vv;
                 float cs = (2 * (v[2][x] - u1 * u2) + C2) /
@@ -1336,7 +1368,10 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
                 for (int i = 0; i < 9; i++)
                     sv[i] = r0p[(size_t)(i / 3) * w + x + (i % 3)];
                 sv[9] = up ? p0[x] + pw * (p1[x] - p0[x]) : 0;
-                iw_combine_px(g, vv, ss_quad(sv, mp, nf), cs, nf, ev, acc);
+                if (up)
+                    iw_combine_px(g, vv, ss_quad(sv, mp, 10), cs, 10, ev, acc);
+                else
+                    iw_combine_px(g, vv, ss_quad(sv, mp, 9), cs, 9, ev, acc);
             }
         }
     }

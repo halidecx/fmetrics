@@ -94,3 +94,44 @@ nonfinite results return an invalid argument error. These checks do
 not establish numerical accuracy for every finite HDR or negative input.
 The solver does not verify all C memory accesses, compiler transformations,
 floating-point approximations, CLI parsers, bindings, or third-party CVVDP.
+
+## Linux x86-64
+
+The x86-64 score check uses a fixed 207×162 RGB8 pair with a partial SIMD
+block. The expected values come from the float kernels at 2d4aca9. Tolerances
+allow for differences in floating-point contraction and reduction order
+across GCC, Clang and Zig. Run the sanitizer loop above with
+`-march=x86-64` and `-march=native` to exercise baseline and native builds.
+
+For a 1920×1080 RGB8 PAM pair on an Intel Core Ultra 9 386H, Zig 0.17.0
+ReleaseFast, these are mean CLI wall times in milliseconds. Each command
+ran on one performance core with two warmups and ten timed runs. The
+measurements include PAM decoding and workspace allocation.
+
+| Metric | main (e6333bc) | Original PR (2d4aca9) | Updated | vs main |
+| --- | ---: | ---: | ---: | ---: |
+| IW-SSIM | 56.1 | 180.3 | 45.8 | 1.22× |
+| MS-SSIM | 19.3 | 32.1 | 13.9 | 1.39× |
+| SSIMULACRA2 | 149.0 | 155.1 | 36.6 | 4.07× |
+| Butteraugli | 434.1 | 512.0 | 255.6 | 1.70× |
+
+Generate the inputs once and reuse them for each build.
+
+```sh
+python - <<'PY'
+import random
+from pathlib import Path
+
+rng = random.Random(8)
+a = rng.randbytes(1920 * 1080 * 3)
+b = bytes(x ^ (y & 7) for x, y in zip(a, rng.randbytes(len(a))))
+header = b"P7\nWIDTH 1920\nHEIGHT 1080\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n"
+for name, data in (("ref", a), ("dst", b)):
+    with Path(f"zig-out/bin/{name}.pam").open("xb") as f:
+        f.write(header + data)
+PY
+for metric in iwssim msssim ssimu2 butter; do
+    taskset -c 0 hyperfine -N --warmup 2 --runs 10 \
+        "./zig-out/bin/fmetrics $metric zig-out/bin/ref.pam zig-out/bin/dst.pam"
+done
+```

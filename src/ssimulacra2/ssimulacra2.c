@@ -1,3 +1,7 @@
+#include "../common/srgb.h"
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "../common/mem.h"
 #include "../common/color.h"
 #include "../common/util.h"
@@ -96,7 +100,7 @@ static inline float ld1(const void *src, int x, bool fp16) {
 static inline void load_rgb1(const uint8_t *p, bool lin, float rgb[3]) {
     if (lin) memcpy(rgb, p, 12);
     else for (int c = 0; c < 3; c++)
-        rgb[c] = fmetrics_srgb_linear(p[c] / 255.0f);
+        rgb[c] = SRGB_LUT[p[c]];
 }
 
 static inline void ssim_edge_1(float m1, float m2, float cr, float sq,
@@ -440,6 +444,26 @@ static void horiz_f32(Plane *p, int w, int slot) {
         vst1q_f32(dst, h0); vst1q_f32(dst + 4, h1);
         if (ssim) { vst1q_f32(dst + 8, h2); vst1q_f32(dst + 12, h3); }
     }
+#elif defined(__SSE2__)
+    for (int x = 0; x < wp; x += 4, dst += stride * 4) {
+        __m128 ma = _mm_setzero_ps(), mb = ma, cr = ma, sq = ma;
+        for (int t = -4; t <= 4; t++) {
+            __m128 k = _mm_set1_ps(K32[t < 0 ? -t : t]);
+            __m128 u = _mm_loadu_ps(a + x + t), v = _mm_loadu_ps(b + x + t);
+            ma += u * k;
+            mb += v * k;
+            if (ssim) {
+                cr += u * v * k;
+                sq += (u - v) * (u - v) * k;
+            }
+        }
+        _mm_storeu_ps(dst, ma);
+        _mm_storeu_ps(dst + 4, mb);
+        if (ssim) {
+            _mm_storeu_ps(dst + 8, cr);
+            _mm_storeu_ps(dst + 12, sq);
+        }
+    }
 #else
     for (int x = 0; x < wp; x += 4, dst += stride * 4)
         for (int i = 0; i < 4; i++) {
@@ -506,16 +530,59 @@ static void measure_one(Scale *s, int y) {
         }
 #endif
         const float *af = a, *bf = b;
-        for (int x = 0, off = 0; x < w; x += 4, off += p->ssim ? 16 : 8)
-            for (int i = 0; i < 4 && x + i < w; i++) {
-                float m[4] = {0};
-                for (int q = 0; q < (p->ssim ? 4 : 2); q++)
-                    for (int t = -4; t <= 4; t++) m[q] += K32[t < 0 ? -t : t] *
-                        ((const float *)r[4 + t])[off + q * 4 + i];
-                ssim_edge_1(m[0], m[1], m[2], m[3], p->edge ? af[x + i] : 0,
-                            p->edge ? bf[x + i] : 0, p->ssim, p->edge,
-                            wt, err ? err + x + i : NULL, p->sum);
+        const int stride = p->ssim ? 4 : 2;
+        int x = 0;
+#if defined(__SSE2__)
+        if (!err) {
+            __m128 zero = _mm_setzero_ps(), eps = _mm_set1_ps(0.0009f);
+            __m128 sign = _mm_castsi128_ps(_mm_set1_epi32(INT_MIN));
+            __m128d sums[6] = {0};
+            for (; x + 4 <= w; x += 4) {
+                __m128 m[4], v[3] = {0};
+                for (int q = 0; q < stride; q++) {
+                    int off = x * stride + q * 4;
+                    m[q] = _mm_loadu_ps((const float *)r[4] + off) * K32[0];
+                    for (int t = 1; t <= 4; t++) {
+                        const float *u = r[4 - t], *brow = r[4 + t];
+                        m[q] += K32[t] * (_mm_loadu_ps(u + off) +
+                                          _mm_loadu_ps(brow + off));
+                    }
+                }
+                if (p->ssim) {
+                    __m128 df = m[0] - m[1], d2 = df * df;
+                    __m128 cov = 2.0f * (m[2] - m[0] * m[1]) + eps;
+                    __m128 var = _mm_max_ps(m[3] - d2, zero);
+                    __m128 d = (var + d2 * cov) / _mm_max_ps(cov + var, eps);
+                    v[0] = _mm_max_ps(d, zero);
+                }
+                if (p->edge) {
+                    __m128 n = _mm_andnot_ps(sign, _mm_loadu_ps(af + x) - m[0]);
+                    __m128 l = _mm_andnot_ps(sign, _mm_loadu_ps(bf + x) - m[1]);
+                    __m128 d = (l - n) / (1.0f + n);
+                    v[1] = _mm_max_ps(d, zero);
+                    v[2] = _mm_max_ps(zero - d, zero);
+                }
+                for (int k = 0; k < 3; k++) {
+                    __m128d lo = _mm_cvtps_pd(v[k]);
+                    __m128d hi = _mm_cvtps_pd(_mm_movehl_ps(v[k], v[k]));
+                    sums[k] += lo + hi;
+                    lo *= lo; hi *= hi;
+                    sums[k + 3] += lo * lo + hi * hi;
+                }
             }
+            for (int k = 0; k < 6; k++) p->sum[k] += sums[k][0] + sums[k][1];
+        }
+#endif
+        for (; x < w; x++) {
+            float m[4] = {0};
+            int off = (x & ~3) * stride + (x & 3);
+            for (int q = 0; q < stride; q++)
+                for (int t = -4; t <= 4; t++) m[q] += K32[t < 0 ? -t : t] *
+                    ((const float *)r[4 + t])[off + q * 4];
+            ssim_edge_1(m[0], m[1], m[2], m[3], p->edge ? af[x] : 0,
+                        p->edge ? bf[x] : 0, p->ssim, p->edge,
+                        wt, err ? err + x : NULL, p->sum);
+        }
     }
 }
 
@@ -682,6 +749,28 @@ static inline __attribute__((always_inline)) void load_pair_core(
     const uint8_t *r0, const uint8_t *r1, void *oy0, void *oy1, void *dr,
     bool ds16, int w, bool two, float ysh, bool lin) {
     int x = 0;
+#if defined(__SSE2__)
+    if (two && dr) for (; x + 16 <= w; x += 16) {
+        float rgb[3][16], pair[3][8];
+        for (int j = 0; j < 2; j++) {
+            const uint8_t *row = j ? r1 : r0;
+            float *out = j ? oy1 : oy0;
+            for (int k = 0; k < 3; k++) for (int i = 0; i < 16; i++) {
+                size_t idx = (size_t)(x + i) * 3 + k;
+                if (lin) memcpy(&rgb[k][i], row + idx * 4, 4);
+                else rgb[k][i] = SRGB_LUT[row[idx]];
+            }
+            for (int i = 0; i < 16; i++)
+                out[x + i] = xyb1(rgb[0][i], rgb[1][i], rgb[2][i], NULL) - ysh;
+            for (int k = 0; k < 3; k++) for (int i = 0; i < 8; i++) {
+                float v = rgb[k][2 * i] + rgb[k][2 * i + 1];
+                if (!j) pair[k][i] = v;
+                else ((float *)dr)[k * ((w + 1) / 2) + x / 2 + i] =
+                    (pair[k][i] + v) * 0.25f;
+            }
+        }
+    }
+#endif
 #if S2_FP16
     if (two && ds16 && dr) {
         const int st = lin ? 12 : 3, nw = (w + 1) / 2;

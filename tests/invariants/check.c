@@ -81,7 +81,35 @@ static void check(int w, int h, bool linear) {
     fmetrics_workspace_destroy(ws);
 }
 
+#if defined(__x86_64__)
+static void check_scores(void) {
+    enum { w = 207, h = 162, n = w * h * 3 };
+    uint8_t a[n], b[n];
+    uint32_t seed = 42;
+    for (int i = 0; i < n; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        a[i] = seed >> 24;
+        b[i] = a[i] ^ ((seed >> 16) & 31);
+    }
+    FmetricsImg r = {a, w, h, w * 3, 1, 1, false}, d = r;
+    d.data = b;
+    FmetricsWorkspace *ws = fmetrics_workspace_create();
+    for (int i = 0; i < 4; i++) {
+        double s;
+        assert(!metrics[i](ws, &r, &d, &s));
+        const double expected[] = {0.98587688, 0.98795481,
+                                   39.76566, 1.4935095};
+        const double tolerance[] = {0.0002, 0.00002, 0.002, 0.00002};
+        assert(fabs(s - expected[i]) < tolerance[i]);
+    }
+    fmetrics_workspace_destroy(ws);
+}
+#endif
+
 int main(void) {
+#if defined(__x86_64__)
+    check_scores();
+#endif
     char data[128];
     ScratchBuffer buf = {data, 128, 1};
     assert(!scratch_alloc(&buf, SIZE_MAX) && buf.offset == 1);

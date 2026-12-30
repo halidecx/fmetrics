@@ -1,11 +1,13 @@
 #include "../common/srgb.h"
-#if defined(__SSE2__)
-#include <emmintrin.h>
-#endif
 #include "../common/mem.h"
 #include "../common/color.h"
 #include "../common/util.h"
 #include <limits.h>
+#if FM_X86
+#define S2_LP FM_VW
+#else
+#define S2_LP 4
+#endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 typedef float32x4_t vf4;
@@ -124,6 +126,177 @@ static inline void ssim_edge_1(float m1, float m2, float cr, float sq,
 #define PAD_ROWS(a, b, w) for (int i = 1; i <= 4; i++) { \
     (a)[-i] = (a)[i]; (a)[(w) - 1 + i] = (a)[(w) - 1 - i]; \
     (b)[-i] = (b)[i]; (b)[(w) - 1 + i] = (b)[(w) - 1 - i]; }
+
+#if FM_X86
+#if FM_AVX2
+#define FM_SRLI(a, n) _mm256_srli_epi32((a), (n))
+#define FM_MASK(a) _mm256_movemask_ps(a)
+#define FM_ILD(p) _mm256_loadu_si256((const __m256i *)(p))
+#define FM_SHUF(a, b, m) _mm256_shuffle_ps((a), (b), (m))
+#define FM_LD2(a, b) _mm256_insertf128_ps( \
+    _mm256_castps128_ps256(_mm_loadu_ps(a)), _mm_loadu_ps(b), 1)
+static inline fm_vf ds_x86(fm_vf s0, fm_vf s1, fm_vf sc) {
+    fm_vf h = _mm256_hadd_ps(s0, s1);
+    return FM_MUL(FM_CAST_IF(_mm256_permute4x64_epi64(
+        FM_CAST_FI(h), 0xd8)), sc);
+}
+#else
+#define FM_SRLI(a, n) _mm_srli_epi32((a), (n))
+#define FM_MASK(a) _mm_movemask_ps(a)
+#define FM_ILD(p) _mm_loadu_si128((const __m128i *)(p))
+#define FM_SHUF(a, b, m) _mm_shuffle_ps((a), (b), (m))
+static inline fm_vf ds_x86(fm_vf s0, fm_vf s1, fm_vf sc) {
+    return FM_MUL(FM_ADD(_mm_shuffle_ps(s0, s1, 0x88),
+                         _mm_shuffle_ps(s0, s1, 0xdd)), sc);
+}
+#endif
+static inline fm_vf dot3_x86(fm_vf r, fm_vf g, fm_vf b, float cr, float cg,
+                             float cb) {
+    return FM_FMA(FM_FMA(FM_FMA(FM_SET(0.0037930734f), b, FM_SET(cb)),
+                         g, FM_SET(cg)), r, FM_SET(cr));
+}
+static inline fm_vf root_pos_x86(fm_vf x) {
+    fm_vi b = FM_CAST_FI(x);
+    fm_vi t = FM_IADD(FM_SRLI(b, 2), FM_SRLI(b, 4));
+    t = FM_IADD(t, FM_SRLI(t, 4));
+    t = FM_IADD(t, FM_SRLI(t, 8));
+    fm_vf y = FM_CAST_IF(FM_IADD(FM_ISET(0x2a511000), t));
+    fm_vf y3 = FM_MUL(FM_MUL(y, y), y);
+    return FM_FMA(y, FM_MUL(y, FM_SUB(x, y3)),
+                  fm_rcp(FM_FMA(x, FM_SET(2.0f), y3)));
+}
+static inline fm_vf xyb_y_x86(fm_vf r, fm_vf g, fm_vf b, fm_vf ysh) {
+    fm_vf m = dot3_x86(r, g, b, 0.265f, 0.657f, 0.078f);
+    fm_vf c = root_pos_x86(m);
+    fm_vf u = FM_MUL(FM_MUL(FM_SET(0.035f), FM_SUB(r, g)), FM_RCP0(m));
+    return FM_SUB(FM_MUL(c, FM_FMS(FM_SET(1.0f), FM_SET(1.0f / 9),
+                                   FM_MUL(u, u))), ysh);
+}
+static inline void load_rgb_f32_x86(const uint8_t *p, fm_vf *r, fm_vf *g,
+                                    fm_vf *b) {
+#if FM_AVX2
+    const fm_vf a = FM_LD2((const float *)p, (const float *)(p + 48));
+    const fm_vf c = FM_LD2((const float *)(p + 16), (const float *)(p + 64));
+    const fm_vf d = FM_LD2((const float *)(p + 32), (const float *)(p + 80));
+#else
+    const fm_vf a = FM_LD((const float *)p), c = FM_LD((const float *)(p + 16));
+    const fm_vf d = FM_LD((const float *)(p + 32));
+#endif
+    const fm_vf r23 = FM_SHUF(c, d, _MM_SHUFFLE(1, 1, 2, 2));
+    const fm_vf g01 = FM_SHUF(a, c, _MM_SHUFFLE(0, 0, 1, 1));
+    const fm_vf g23 = FM_SHUF(c, d, _MM_SHUFFLE(2, 2, 3, 3));
+    const fm_vf b01 = FM_SHUF(a, c, _MM_SHUFFLE(1, 1, 2, 2));
+    *r = FM_SHUF(a, r23, _MM_SHUFFLE(2, 0, 3, 0));
+    *g = FM_SHUF(g01, g23, _MM_SHUFFLE(2, 0, 2, 0));
+    *b = FM_SHUF(b01, d, _MM_SHUFFLE(3, 0, 2, 0));
+}
+static inline void load_rgb_u8_x86(const uint8_t *p, fm_vf *r, fm_vf *g,
+                                   fm_vf *b, int hi) {
+#if FM_AVX2
+    const __m128i s0 = _mm_setr_epi8(
+        0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1, -1);
+    const __m128i s1 = _mm_setr_epi8(
+        4, 7, 10, 13, 5, 8, 11, 14, 6, 9, 12, 15, -1, -1, -1, -1);
+    __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), s0);
+    __m128i c = _mm_shuffle_epi8(
+        _mm_loadu_si128((const __m128i *)(p + (hi ? 8 : 12))), hi ? s1 : s0);
+    __m128i rg = _mm_unpacklo_epi32(a, c), bb = _mm_unpackhi_epi32(a, c);
+    *r = _mm256_i32gather_ps(SRGB_LUT, _mm256_cvtepu8_epi32(rg), 4);
+    *g = _mm256_i32gather_ps(SRGB_LUT, _mm256_cvtepu8_epi32(
+        _mm_srli_si128(rg, 8)), 4);
+    *b = _mm256_i32gather_ps(SRGB_LUT, _mm256_cvtepu8_epi32(bb), 4);
+#else
+    (void)hi;
+    *r = _mm_setr_ps(SRGB_LUT[p[0]], SRGB_LUT[p[3]], SRGB_LUT[p[6]],
+                     SRGB_LUT[p[9]]);
+    *g = _mm_setr_ps(SRGB_LUT[p[1]], SRGB_LUT[p[4]], SRGB_LUT[p[7]],
+                     SRGB_LUT[p[10]]);
+    *b = _mm_setr_ps(SRGB_LUT[p[2]], SRGB_LUT[p[5]], SRGB_LUT[p[8]],
+                     SRGB_LUT[p[11]]);
+#endif
+}
+static inline void vblur_q1_x86(const void *const *r, int off, fm_vf a[4]) {
+    const fm_vf k0 = FM_SET(K32[0]), k1 = FM_SET(K32[1]), k2 = FM_SET(K32[2]);
+    const fm_vf k3 = FM_SET(K32[3]), k4 = FM_SET(K32[4]);
+    fm_vf x;
+#define QL(i) x = FM_LD((const float *)r[i] + off)
+#define QI(j) a[j] = FM_MUL(x, k4)
+#define QA(j, k) a[j] = FM_FMA(a[j], x, k)
+    QL(0); QI(0); QL(1); QA(0, k3); QI(1);
+    QL(2); QA(0, k2); QA(1, k3); QI(2);
+    QL(3); QA(0, k1); QA(1, k2); QA(2, k3); QI(3);
+    QL(4); QA(0, k0); QA(1, k1); QA(2, k2); QA(3, k3);
+    QL(5); QA(0, k1); QA(1, k0); QA(2, k1); QA(3, k2);
+    QL(6); QA(0, k2); QA(1, k1); QA(2, k0); QA(3, k1);
+    QL(7); QA(0, k3); QA(1, k2); QA(2, k1); QA(3, k0);
+    QL(8); QA(0, k4); QA(1, k3); QA(2, k2); QA(3, k1);
+    QL(9); QA(1, k4); QA(2, k3); QA(3, k2);
+    QL(10); QA(2, k4); QA(3, k3); QL(11); QA(3, k4);
+#undef QL
+#undef QI
+#undef QA
+}
+static inline __attribute__((always_inline)) void mq_x86_core(
+    const void *const *r, const void *const *a, const void *const *b, int w,
+    double sum[6], int mode) {
+    static const uint32_t TM[16] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    const bool ssim = mode != 1, edge = mode != 0;
+    const fm_vf z = FM_ZERO(), one = FM_SET(1.0f), c0 = FM_SET(9e-4f);
+    const fm_vf two = FM_SET(2.0f);
+    const int step = ssim ? 4 * FM_VW : 2 * FM_VW, wm = w & ~(FM_VW - 1);
+    fm_vf acc[6] = {z, z, z, z, z, z};
+#define MQ_BODY(MASK) do { \
+    fm_vf m1[4], m2[4], cr[4], sq[4]; \
+    vblur_q1_x86(r, off, m1); vblur_q1_x86(r, off + FM_VW, m2); \
+    if (edge) for (int q = 0; q < 4; q++) { \
+        const fm_vf n1 = FM_ABS(FM_SUB(FM_LD((const float *)a[q] + x), m1[q]));\
+        const fm_vf n2 = FM_ABS(FM_SUB(FM_LD((const float *)b[q] + x), m2[q]));\
+        const fm_vf iv = fm_rcp(FM_ADD(one, n1)); \
+        if (mode == 2) { \
+            fm_vf _v = FM_MUL(FM_MAX(FM_SUB(n1, n2), z), iv); MASK; \
+            const fm_vf _v2 = FM_MUL(_v, _v); \
+            acc[5] = FM_FMA(acc[5], _v2, _v2); \
+        } else { \
+            const fm_vf e = FM_MUL(FM_SUB(n2, n1), iv); \
+            fm_vf _v = FM_MAX(e, z); MASK; fm_vf _v2 = FM_MUL(_v, _v); \
+            acc[1] = FM_ADD(acc[1], _v); acc[4] = FM_FMA(acc[4], _v2, _v2); \
+            _v = FM_MAX(FM_SUB(z, e), z); MASK; _v2 = FM_MUL(_v, _v); \
+            acc[2] = FM_ADD(acc[2], _v); acc[5] = FM_FMA(acc[5], _v2, _v2); \
+        } \
+    } \
+    if (ssim) { \
+        vblur_q1_x86(r, off + 2 * FM_VW, cr); \
+        for (int q = 0; q < 4; q++) { \
+            const fm_vf df = FM_SUB(m1[q], m2[q]); \
+            cr[q] = FM_FMA(c0, two, FM_FMS(cr[q], m1[q], m2[q])); \
+            m1[q] = FM_MUL(df, df); \
+        } \
+        vblur_q1_x86(r, off + 3 * FM_VW, sq); \
+        for (int q = 0; q < 4; q++) { \
+            const fm_vf d2 = m1[q], cov = cr[q]; \
+            const fm_vf var = FM_MAX(FM_SUB(sq[q], d2), z); \
+            fm_vf _v = FM_MAX(FM_MUL(FM_FMA(var, d2, cov), \
+                fm_rcp(FM_MAX(FM_ADD(cov, var), c0))), z); MASK; \
+            const fm_vf _v2 = FM_MUL(_v, _v); \
+            if (mode != 2) acc[0] = FM_ADD(acc[0], _v); \
+            acc[3] = FM_FMA(acc[3], _v2, _v2); \
+        } \
+    } } while (0)
+    int x = 0, off = 0;
+    for (; x < wm; x += FM_VW, off += step) MQ_BODY((void)0);
+    if (x < w) {
+        const fm_vf tm = FM_CAST_IF(FM_ILD(TM + 8 - (w - x)));
+        MQ_BODY(_v = FM_AND(_v, tm));
+    }
+#undef MQ_BODY
+    for (int i = 0; i < 6; i++) sum[i] += fm_hsum(acc[i]);
+}
+#define DEF_MQ_X86(M) static __attribute__((noinline)) void mq_x86_m##M( \
+    const void *const *r, const void *const *a, const void *const *b, int w, \
+    double sum[6]) { mq_x86_core(r, a, b, w, sum, M); }
+DEF_MQ_X86(0) DEF_MQ_X86(1) DEF_MQ_X86(2) DEF_MQ_X86(3)
+#undef DEF_MQ_X86
+#endif
 
 #if defined(__ARM_NEON)
 #define HORIZ_0(V, LD, SUB, MUL, ML, k) \
@@ -387,7 +560,7 @@ static void xyb_row_s1_f16(const f16 *r, const f16 *g, const f16 *b, f16 *ox,
             vmulq_laneq_f16(vsubq_f16(vr, vg), kx, 4), vrecpeq_f16(m))));
     }
     for (; x < w; x++) {
-        float vx;
+        float vx = 0;
         oy[x] = (f16)(xyb1(0.25f * (float)r[x], 0.25f * (float)g[x],
                            0.25f * (float)b[x], &vx) - y_shift);
         ox[x] = (f16)vx;
@@ -423,13 +596,14 @@ static inline void row16_f16(const uint8_t *row, f16 *oy, vh8 ysh, vh8 out[3],
 #endif
 
 static void horiz_f32(Plane *p, int w, int slot) {
-    const int wp = p->wp, stride = p->ssim ? 4 : 2;
+    const int wp = p->wp;
     const bool ssim = p->ssim;
     float *a = raw_row(p, 0, slot), *b = raw_row(p, 1, slot);
     PAD_ROWS(a, b, w);
-    for (int i = w + 4; i < wp + 4; i++) a[i] = b[i] = 0;
+    for (int i = w + 4; i < wp + S2_LP; i++) a[i] = b[i] = 0;
     float *restrict dst = ring_row(p, slot);
 #if defined(__ARM_NEON)
+    const int stride = ssim ? 4 : 2;
     const vf4 k03 = vld1q_f32(K32), k4 = F4(K32[4]);
     for (int x = 0; x < wp; x += 4, dst += stride * 4) {
         HORIZ_0(vf4, vld1q_f32, vsubq_f32, vmulq_f32, vmulq_laneq_f32, k03);
@@ -444,27 +618,61 @@ static void horiz_f32(Plane *p, int w, int slot) {
         vst1q_f32(dst, h0); vst1q_f32(dst + 4, h1);
         if (ssim) { vst1q_f32(dst + 8, h2); vst1q_f32(dst + 12, h3); }
     }
-#elif defined(__SSE2__)
-    for (int x = 0; x < wp; x += 4, dst += stride * 4) {
-        __m128 ma = _mm_setzero_ps(), mb = ma, cr = ma, sq = ma;
-        for (int t = -4; t <= 4; t++) {
-            __m128 k = _mm_set1_ps(K32[t < 0 ? -t : t]);
-            __m128 u = _mm_loadu_ps(a + x + t), v = _mm_loadu_ps(b + x + t);
-            ma += u * k;
-            mb += v * k;
-            if (ssim) {
-                cr += u * v * k;
-                sq += (u - v) * (u - v) * k;
-            }
+#elif FM_X86
+    const fm_vf k0 = FM_SET(K32[0]), k1 = FM_SET(K32[1]), k2 = FM_SET(K32[2]);
+    const fm_vf k3 = FM_SET(K32[3]), k4 = FM_SET(K32[4]);
+    if (ssim) {
+        fm_vf a4p = FM_LD(a - 4), b4p = FM_LD(b - 4), d4p = FM_SUB(a4p, b4p);
+        fm_vf ab4p = FM_MUL(a4p, b4p), sq4p = FM_MUL(d4p, d4p);
+#if !FM_AVX2
+        fm_vf ac = FM_LD(a), bc = FM_LD(b), dc = FM_SUB(ac, bc);
+        fm_vf abc = FM_MUL(ac, bc), sqc = FM_MUL(dc, dc);
+#endif
+        for (int x = 0; x < wp; x += FM_VW, dst += 4 * FM_VW) {
+            const fm_vf a4n = FM_LD(a + x + 4), b4n = FM_LD(b + x + 4);
+            const fm_vf d4n = FM_SUB(a4n, b4n);
+            const fm_vf ab4n = FM_MUL(a4n, b4n), sq4n = FM_MUL(d4n, d4n);
+#if FM_AVX2
+            const fm_vf ac = FM_LD(a + x), bc = FM_LD(b + x);
+            const fm_vf dc = FM_SUB(ac, bc);
+            const fm_vf abc = FM_MUL(ac, bc), sqc = FM_MUL(dc, dc);
+#endif
+            fm_vf h0 = FM_FMA(FM_MUL(ac, k0), FM_ADD(a4p, a4n), k4);
+            fm_vf h1 = FM_FMA(FM_MUL(bc, k0), FM_ADD(b4p, b4n), k4);
+            fm_vf h2 = FM_FMA(FM_MUL(abc, k0), FM_ADD(ab4p, ab4n), k4);
+            fm_vf h3 = FM_FMA(FM_MUL(sqc, k0), FM_ADD(sq4p, sq4n), k4);
+#define HT(t, kt) do { \
+    const fm_vf am = FM_LD(a + x - (t)), ap = FM_LD(a + x + (t)); \
+    const fm_vf bm = FM_LD(b + x - (t)), bp = FM_LD(b + x + (t)); \
+    const fm_vf dm = FM_SUB(am, bm), dp = FM_SUB(ap, bp); \
+    h0 = FM_FMA(h0, FM_ADD(am, ap), kt); \
+    h1 = FM_FMA(h1, FM_ADD(bm, bp), kt); \
+    h2 = FM_FMA(h2, FM_FMA(FM_MUL(am, bm), ap, bp), kt); \
+    h3 = FM_FMA(h3, FM_FMA(FM_MUL(dm, dm), dp, dp), kt); } while (0)
+            HT(1, k1); HT(2, k2); HT(3, k3);
+#undef HT
+            FM_ST(dst, h0); FM_ST(dst + FM_VW, h1);
+            FM_ST(dst + 2 * FM_VW, h2); FM_ST(dst + 3 * FM_VW, h3);
+#if FM_AVX2
+            a4p = a4n; b4p = b4n; ab4p = ab4n; sq4p = sq4n;
+#else
+            a4p = ac; ac = a4n; b4p = bc; bc = b4n;
+            ab4p = abc; abc = ab4n; sq4p = sqc; sqc = sq4n;
+#endif
         }
-        _mm_storeu_ps(dst, ma);
-        _mm_storeu_ps(dst + 4, mb);
-        if (ssim) {
-            _mm_storeu_ps(dst + 8, cr);
-            _mm_storeu_ps(dst + 12, sq);
+    } else for (int x = 0; x < wp; x += FM_VW, dst += 2 * FM_VW) {
+        fm_vf h0 = FM_MUL(FM_LD(a + x), k0), h1 = FM_MUL(FM_LD(b + x), k0);
+        const fm_vf ks[4] = {k1, k2, k3, k4};
+        for (int t = 1; t <= 4; t++) {
+            h0 = FM_FMA(h0, FM_ADD(FM_LD(a + x - t), FM_LD(a + x + t)),
+                        ks[t - 1]);
+            h1 = FM_FMA(h1, FM_ADD(FM_LD(b + x - t), FM_LD(b + x + t)),
+                        ks[t - 1]);
         }
+        FM_ST(dst, h0); FM_ST(dst + FM_VW, h1);
     }
 #else
+    const int stride = ssim ? 4 : 2;
     for (int x = 0; x < wp; x += 4, dst += stride * 4)
         for (int i = 0; i < 4; i++) {
             float h[4] = {0};
@@ -532,53 +740,55 @@ static void measure_one(Scale *s, int y) {
         const float *af = a, *bf = b;
         const int stride = p->ssim ? 4 : 2;
         int x = 0;
-#if defined(__SSE2__)
+#if FM_X86
         if (!err) {
-            __m128 zero = _mm_setzero_ps(), eps = _mm_set1_ps(0.0009f);
-            __m128 sign = _mm_castsi128_ps(_mm_set1_epi32(INT_MIN));
-            __m128d sums[6] = {0};
-            for (; x + 4 <= w; x += 4) {
-                __m128 m[4], v[3] = {0};
+            const fm_vf z = FM_ZERO(), c0 = FM_SET(9e-4f), one = FM_SET(1.0f);
+            const fm_vf two = FM_SET(2.0f);
+            fm_vf acc[6] = {z, z, z, z, z, z};
+            for (; x + FM_VW <= w; x += FM_VW) {
+                fm_vf m[4];
                 for (int q = 0; q < stride; q++) {
-                    int off = x * stride + q * 4;
-                    m[q] = _mm_loadu_ps((const float *)r[4] + off) * K32[0];
-                    for (int t = 1; t <= 4; t++) {
-                        const float *u = r[4 - t], *brow = r[4 + t];
-                        m[q] += K32[t] * (_mm_loadu_ps(u + off) +
-                                          _mm_loadu_ps(brow + off));
-                    }
+                    int off = x * stride + q * FM_VW;
+                    m[q] = FM_MUL(FM_LD((const float *)r[4] + off),
+                                  FM_SET(K32[0]));
+                    for (int t = 1; t <= 4; t++)
+                        m[q] = FM_FMA(m[q], FM_ADD(
+                            FM_LD((const float *)r[4 - t] + off),
+                            FM_LD((const float *)r[4 + t] + off)),
+                            FM_SET(K32[t]));
                 }
                 if (p->ssim) {
-                    __m128 df = m[0] - m[1], d2 = df * df;
-                    __m128 cov = 2.0f * (m[2] - m[0] * m[1]) + eps;
-                    __m128 var = _mm_max_ps(m[3] - d2, zero);
-                    __m128 d = (var + d2 * cov) / _mm_max_ps(cov + var, eps);
-                    v[0] = _mm_max_ps(d, zero);
+                    const fm_vf df = FM_SUB(m[0], m[1]), d2 = FM_MUL(df, df);
+                    const fm_vf cov = FM_FMA(c0, two, FM_FMS(m[2], m[0], m[1]));
+                    const fm_vf var = FM_MAX(FM_SUB(m[3], d2), z);
+                    const fm_vf v = FM_MAX(FM_MUL(FM_FMA(var, d2, cov),
+                        fm_rcp(FM_MAX(FM_ADD(cov, var), c0))), z);
+                    const fm_vf v2 = FM_MUL(v, v);
+                    acc[0] = FM_ADD(acc[0], v);
+                    acc[3] = FM_FMA(acc[3], v2, v2);
                 }
                 if (p->edge) {
-                    __m128 n = _mm_andnot_ps(sign, _mm_loadu_ps(af + x) - m[0]);
-                    __m128 l = _mm_andnot_ps(sign, _mm_loadu_ps(bf + x) - m[1]);
-                    __m128 d = (l - n) / (1.0f + n);
-                    v[1] = _mm_max_ps(d, zero);
-                    v[2] = _mm_max_ps(zero - d, zero);
-                }
-                for (int k = 0; k < 3; k++) {
-                    __m128d lo = _mm_cvtps_pd(v[k]);
-                    __m128d hi = _mm_cvtps_pd(_mm_movehl_ps(v[k], v[k]));
-                    sums[k] += lo + hi;
-                    lo *= lo; hi *= hi;
-                    sums[k + 3] += lo * lo + hi * hi;
+                    const fm_vf n1 = FM_ABS(FM_SUB(FM_LD(af + x), m[0]));
+                    const fm_vf n2 = FM_ABS(FM_SUB(FM_LD(bf + x), m[1]));
+                    const fm_vf d = FM_MUL(FM_SUB(n2, n1),
+                                           fm_rcp(FM_ADD(one, n1)));
+                    const fm_vf v1 = FM_MAX(d, z), v2 = FM_MAX(FM_SUB(z, d), z);
+                    const fm_vf s1 = FM_MUL(v1, v1), s2 = FM_MUL(v2, v2);
+                    acc[1] = FM_ADD(acc[1], v1);
+                    acc[4] = FM_FMA(acc[4], s1, s1);
+                    acc[2] = FM_ADD(acc[2], v2);
+                    acc[5] = FM_FMA(acc[5], s2, s2);
                 }
             }
-            for (int k = 0; k < 6; k++) p->sum[k] += sums[k][0] + sums[k][1];
+            for (int k = 0; k < 6; k++) p->sum[k] += fm_hsum(acc[k]);
         }
 #endif
         for (; x < w; x++) {
             float m[4] = {0};
-            int off = (x & ~3) * stride + (x & 3);
+            int off = (x & ~(S2_LP - 1)) * stride + (x & (S2_LP - 1));
             for (int q = 0; q < stride; q++)
                 for (int t = -4; t <= 4; t++) m[q] += K32[t < 0 ? -t : t] *
-                    ((const float *)r[4 + t])[off + q * 4];
+                    ((const float *)r[4 + t])[off + q * S2_LP];
             ssim_edge_1(m[0], m[1], m[2], m[3], p->edge ? af[x] : 0,
                         p->edge ? bf[x] : 0, p->ssim, p->edge,
                         wt, err ? err + x : NULL, p->sum);
@@ -587,7 +797,7 @@ static void measure_one(Scale *s, int y) {
 }
 
 static void measure_quad(Scale *s, int y) {
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) || FM_X86
     if (!s->error) {
         int rows[12];
         for (int k = 0; k < 12; k++) rows[k] = reflect(y + k - 4, s->h) % 12;
@@ -610,9 +820,14 @@ static void measure_quad(Scale *s, int y) {
                 continue;
             }
 #endif
+#if FM_X86
+            (p->mode == 0 ? mq_x86_m0 : p->mode == 1 ? mq_x86_m1 :
+             p->mode == 2 ? mq_x86_m2 : mq_x86_m3)(rp, ap, bp, s->w, p->sum);
+#else
             for (int q = 0; q < 4; q += 2)
                 (p->mode == 0 ? mp_f32_m0 : p->mode == 1 ? mp_f32_m1 :
                  mp_f32_m3)(rp + q, ap + q, bp + q, s->w, p->sum);
+#endif
         }
         return;
     }
@@ -636,7 +851,39 @@ static void xyb_row_f32(const float *r, const float *g, const float *b,
     void *oyv = raw_row(&pl[1], img, slot);
     void *obv = pl[2].raw[img] ? raw_row(&pl[2], img, slot) : NULL;
     int x = 0;
-#if defined(__ARM_NEON)
+#if FM_X86
+    const fm_vf one = FM_SET(1.0f), ysh = FM_SET(s->y_shift);
+    if (!obv) for (; x + FM_VW <= w; x += FM_VW) {
+        const fm_vf vr = FM_LD(r + x), vg = FM_LD(g + x), vb = FM_LD(b + x);
+        if (__builtin_expect(FM_MASK(FM_MIN(vr, FM_MIN(vg, vb))), 0)) break;
+        const fm_vf m = dot3_x86(vr, vg, vb, 0.265f, 0.657f, 0.078f);
+        const fm_vf c = root_pos_x86(m);
+        const fm_vf u = FM_MUL(FM_MUL(FM_SET(0.035f), FM_SUB(vr, vg)),
+                               FM_RCP0(m));
+        const fm_vf u2 = FM_MUL(u, u);
+        FM_ST((float *)oyv + x, FM_SUB(FM_MUL(c, FM_FMS(one, FM_SET(1.0f / 9),
+                                                        u2)), ysh));
+        if (oxv) FM_ST((float *)oxv + x, FM_MUL(
+            FM_MUL(FM_MUL(c, FM_SET(14.0f / 3)), u),
+            FM_FMA(one, FM_SET(5.0f / 27), u2)));
+    } else for (; x + FM_VW <= w; x += FM_VW) {
+        const fm_vf vr = FM_LD(r + x), vg = FM_LD(g + x), vb = FM_LD(b + x);
+        if (__builtin_expect(FM_MASK(FM_MIN(vr, FM_MIN(vg, vb))), 0)) break;
+        const fm_vf m = dot3_x86(vr, vg, vb, 0.265f, 0.657f, 0.078f);
+        const fm_vf c = root_pos_x86(m);
+        const fm_vf u = FM_MUL(FM_MUL(FM_SET(0.035f), FM_SUB(vr, vg)),
+                               FM_RCP0(m));
+        const fm_vf u2 = FM_MUL(u, u);
+        const fm_vf yy = FM_MUL(c, FM_FMS(one, FM_SET(1.0f / 9), u2));
+        FM_ST((float *)oyv + x, FM_SUB(yy, ysh));
+        if (oxv) FM_ST((float *)oxv + x, FM_MUL(
+            FM_MUL(FM_MUL(c, FM_SET(14.0f / 3)), u),
+            FM_FMA(one, FM_SET(5.0f / 27), u2)));
+        FM_ST((float *)obv + x, FM_SUB(root_pos_x86(FM_MAX(
+            dot3_x86(vr, vg, vb, 0.24342269f, 0.20476745f, 0.55180986f),
+            FM_SET(1e-12f))), yy));
+    }
+#elif defined(__ARM_NEON)
     const vf4 one = F4(1.0f), ysh = F4(s->y_shift);
     for (; x + 4 <= w; x += 4) {
         const vf4 vr = vld1q_f32(r + x), vg = vld1q_f32(g + x);
@@ -659,7 +906,7 @@ static void xyb_row_f32(const float *r, const float *g, const float *b,
     }
 #endif
     for (; x < w; x++) {
-        float vx;
+        float vx = 0;
         const float yy = xyb1(r[x], g[x], b[x], oxv ? &vx : NULL);
         st1(oyv, x, pl[1].fp16, yy - s->y_shift);
         if (oxv) st1(oxv, x, pl[0].fp16, vx);
@@ -705,7 +952,13 @@ static void push(Scale *s) {
                 vst1q_f32(out + x + 4, vcvt_high_f32_f16(rv));
             }
 #endif
-#if defined(__ARM_NEON)
+#if FM_X86
+            for (const float *af = ap, *bf = bp; x + FM_VW <= hw; x += FM_VW)
+                FM_ST(out + x, ds_x86(
+                    FM_ADD(FM_LD(af + 2 * x), FM_LD(bf + 2 * x)),
+                    FM_ADD(FM_LD(af + 2 * x + FM_VW),
+                           FM_LD(bf + 2 * x + FM_VW)), FM_SET(0.25f)));
+#elif defined(__ARM_NEON)
             if (!f16r) for (const float *af = ap, *bf = bp; x + 4 <= hw; x += 4)
                 vst1q_f32(out + x, DS_V(vld1q_f32, vaddq_f32, vpaddq_f32,
                                         vmulq_f32, F4(0.25f), 4, af, bf));
@@ -749,27 +1002,57 @@ static inline __attribute__((always_inline)) void load_pair_core(
     const uint8_t *r0, const uint8_t *r1, void *oy0, void *oy1, void *dr,
     bool ds16, int w, bool two, float ysh, bool lin) {
     int x = 0;
-#if defined(__SSE2__)
-    if (two && dr) for (; x + 16 <= w; x += 16) {
-        float rgb[3][16], pair[3][8];
-        for (int j = 0; j < 2; j++) {
-            const uint8_t *row = j ? r1 : r0;
-            float *out = j ? oy1 : oy0;
-            for (int k = 0; k < 3; k++) for (int i = 0; i < 16; i++) {
-                size_t idx = (size_t)(x + i) * 3 + k;
-                if (lin) memcpy(&rgb[k][i], row + idx * 4, 4);
-                else rgb[k][i] = SRGB_LUT[row[idx]];
+#if FM_X86
+    if (two && dr) {
+        const int st = lin ? 12 : 3, nw = (w + 1) / 2;
+        const fm_vf vysh = FM_SET(ysh), q = FM_SET(0.25f);
+        float *o0 = oy0, *o1 = oy1, *df = dr;
+        if (!lin) {
+            for (; x + 2 * FM_VW <= w; x += 2 * FM_VW) {
+                fm_vf ra, ga, ba, rb, gb, bb;
+                load_rgb_u8_x86(r0 + (size_t)x * 3, &ra, &ga, &ba, 0);
+                FM_ST(o0 + x, xyb_y_x86(ra, ga, ba, vysh));
+                load_rgb_u8_x86(r0 + (size_t)(x + FM_VW) * 3,
+                                &rb, &gb, &bb, 1);
+                FM_ST(o0 + x + FM_VW, xyb_y_x86(rb, gb, bb, vysh));
+                FM_ST(df + x / 2, ds_x86(ra, rb, q));
+                FM_ST(df + nw + x / 2, ds_x86(ga, gb, q));
+                FM_ST(df + 2 * nw + x / 2, ds_x86(ba, bb, q));
             }
-            for (int i = 0; i < 16; i++)
-                out[x + i] = xyb1(rgb[0][i], rgb[1][i], rgb[2][i], NULL) - ysh;
-            for (int k = 0; k < 3; k++) for (int i = 0; i < 8; i++) {
-                float v = rgb[k][2 * i] + rgb[k][2 * i + 1];
-                if (!j) pair[k][i] = v;
-                else ((float *)dr)[k * ((w + 1) / 2) + x / 2 + i] =
-                    (pair[k][i] + v) * 0.25f;
+            for (int x1 = 0; x1 < x; x1 += 2 * FM_VW) {
+                fm_vf ra, ga, ba, rb, gb, bb;
+                load_rgb_u8_x86(r1 + (size_t)x1 * 3, &ra, &ga, &ba, 0);
+                FM_ST(o1 + x1, xyb_y_x86(ra, ga, ba, vysh));
+                load_rgb_u8_x86(r1 + (size_t)(x1 + FM_VW) * 3,
+                                &rb, &gb, &bb, 1);
+                FM_ST(o1 + x1 + FM_VW, xyb_y_x86(rb, gb, bb, vysh));
+                FM_ST(df + x1 / 2,
+                      FM_ADD(FM_LD(df + x1 / 2), ds_x86(ra, rb, q)));
+                FM_ST(df + nw + x1 / 2,
+                      FM_ADD(FM_LD(df + nw + x1 / 2), ds_x86(ga, gb, q)));
+                FM_ST(df + 2 * nw + x1 / 2,
+                      FM_ADD(FM_LD(df + 2 * nw + x1 / 2), ds_x86(ba, bb, q)));
             }
+        } else for (; x + 2 * FM_VW <= w; x += 2 * FM_VW) {
+            fm_vf s[2][3];
+            for (int h = 0; h < 2; h++) {
+                const size_t xo = (size_t)(x + h * FM_VW) * st;
+                fm_vf ra, ga, ba, rb, gb, bb;
+                load_rgb_f32_x86(r0 + xo, &ra, &ga, &ba);
+                load_rgb_f32_x86(r1 + xo, &rb, &gb, &bb);
+                fm_vf mn = FM_MIN(FM_MIN(ra, ga), FM_MIN(ba, rb));
+                if (__builtin_expect(FM_MASK(FM_MIN(mn, FM_MIN(gb, bb))), 0))
+                    goto tail;
+                FM_ST(o0 + x + h * FM_VW, xyb_y_x86(ra, ga, ba, vysh));
+                FM_ST(o1 + x + h * FM_VW, xyb_y_x86(rb, gb, bb, vysh));
+                s[h][0] = FM_ADD(ra, rb); s[h][1] = FM_ADD(ga, gb);
+                s[h][2] = FM_ADD(ba, bb);
+            }
+            for (int c = 0; c < 3; c++)
+                FM_ST(df + (size_t)c * nw + x / 2, ds_x86(s[0][c], s[1][c], q));
         }
     }
+tail:
 #endif
 #if S2_FP16
     if (two && ds16 && dr) {
@@ -862,7 +1145,7 @@ static int setup_scales(Scale scales[5], int w, int h, bool sdr, float ysh,
             if (!p->ssim && !p->edge) continue;
             p->fp16 = S2_FP16 && (!lv || (sdr && lv <= 3 && wt[0] < 50));
             p->mode = !p->edge ? 0 : !p->ssim ? 1 : wt[4] < 0.01 ? 2 : 3;
-            const int lp = p->fp16 ? 8 : 4, esz = p->fp16 ? 2 : 4;
+            const int lp = p->fp16 ? 8 : S2_LP, esz = p->fp16 ? 2 : 4;
             p->wp = (w + lp - 1) & ~(lp - 1);
             p->raw_stride = p->wp + lp + 16;
             for (int k = 0; k < 2; k++) {

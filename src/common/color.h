@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "simd_x86.h"
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 
@@ -179,6 +180,28 @@ static inline void fmetrics_luma_row(const FmetricsImg *const img,
         if (!fmetrics_is_linear(img)) {
             const float kr = 0.299f * scale, kg = 0.587f * scale;
             const float kb = 0.114f * scale;
+#if FM_AVX2
+            const __m256i srg = _mm256_setr_epi8(
+                0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1,
+                0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1);
+            const __m256i sb = _mm256_setr_epi8(
+                2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
+                2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1);
+            const __m256i wrg = _mm256_set1_epi32(9798 | (19235 << 16));
+            const __m256i wb = _mm256_set1_epi32(3735);
+            const fm_vf vsc = FM_SET(scale * (1.0f / 32768.0f));
+            for (; x + 10 <= w; x += 8) {
+                __m128i lo = _mm_loadu_si128((const __m128i *)(row + x * 3));
+                __m128i hi = _mm_loadu_si128(
+                    (const __m128i *)(row + x * 3 + 12));
+                __m256i v = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(lo), hi, 1);
+                __m256i y0 = _mm256_madd_epi16(
+                    _mm256_shuffle_epi8(v, srg), wrg);
+                __m256i y1 = _mm256_madd_epi16(_mm256_shuffle_epi8(v, sb), wb);
+                FM_ST(dst + x, FM_MUL(FM_CVT_IF(FM_IADD(y0, y1)), vsc));
+            }
+#endif
             for (; x < w; x++) dst[x] = kr * row[x * 3] +
                 kg * row[x * 3 + 1] + kb * row[x * 3 + 2];
         } else for (; x < w; x++)

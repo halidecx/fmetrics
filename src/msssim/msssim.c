@@ -14,270 +14,415 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <math.h>
-#include <stdbool.h>
-#include <stdlib.h>
-
 #include "../common/mem.h"
 #include "../common/color.h"
 #include "../common/util.h"
 #include "../fmetrics.h"
 
-static FmetricsErr validate_pair(const FmetricsImg *const reference,
-                                 const FmetricsImg *const distorted,
-                                 const double *const result)
-{
-    if (result == NULL || reference == NULL || distorted == NULL ||
-        reference->data == NULL || distorted->data == NULL)
-    {
-        return FMETRICS_ERR_INVALID_ARGUMENT;
-    }
-    const FmetricsErr ref_error = fmetrics_validate_rgb(reference);
-    if (ref_error != FMETRICS_OK) return ref_error;
-    const FmetricsErr dis_error = fmetrics_validate_rgb(distorted);
-    if (dis_error != FMETRICS_OK) return dis_error;
-    if (reference->width != distorted->width ||
-        reference->height != distorted->height)
-    {
-        return FMETRICS_ERR_DIMENSION_MISMATCH;
-    }
-    if (reference->width < 8 || reference->height < 8)
-        return FMETRICS_ERR_IWSSIM_IMG_TOO_SMALL;
-    if (reference->stride < reference->width * 3 ||
-        distorted->stride < distorted->width * 3)
-    {
-        return FMETRICS_ERR_INVALID_ARGUMENT;
-    }
-    return FMETRICS_OK;
+#define RING_H 12
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#define USE_FP16_NEON 1
+#define ALIGN_W 8
+#define LUMA_BIAS 0.5f
+typedef __fp16 pix_t;
+#else
+#define USE_FP16_NEON 0
+#define ALIGN_W 4
+#define LUMA_BIAS 0.0f
+typedef float pix_t;
+#endif
+
+typedef struct Scale {
+    int w, h, s, y, oy;
+    bool last, fast7;
+    pix_t *row[2][2], *ring;
+    double sum;
+    struct Scale *next;
+} Scale;
+
+static const float LUMA_K[3] = { 0.299f, 0.587f, 0.114f };
+
+static inline pix_t *ring_row(const Scale *sc, int y) {
+    return sc->ring + (size_t)(iclip(y, 0, sc->h - 1) % RING_H) * sc->s * 4;
 }
 
-static bool load_luma(const FmetricsImg *const src, ImageD *const dst,
-                      ScratchBuffer *const scratch, const bool hdr)
-{
-    if (!image_alloc(dst, (int)src->width, (int)src->height, scratch))
-        return false;
-    const float kr = 0.299f / 255.0f;
-    const float kg = 0.587f / 255.0f;
-    const float kb = 0.114f / 255.0f;
-    for (size_t y = 0; y < src->height; y++) {
-        const uint8_t *row =
-            (const uint8_t *)src->data + y * (size_t)src->stride;
-        float *out = dst->data + y * (size_t)dst->width;
-        for (size_t x = 0; x < src->width; x++) {
-            const uint8_t *px = row + x * 3u;
-            out[x] = hdr ? fmetrics_pq_luma(src, x, y) :
-                fmetrics_is_linear(src) ?
-                (float)(fmetrics_sdr_luma(src, x, y) / 255.0) :
-                kr * px[0] + kg * px[1] + kb * px[2];
-        }
+static inline bool f32_luma_px(const uint8_t *src, pix_t *out) {
+    float p[3];
+    memcpy(p, src, sizeof(p));
+    float y = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        uint32_t bits;
+        memcpy(&bits, p + c, 4);
+        if ((bits & 0x7f800000u) == 0x7f800000u) return false;
+        const float a = fabsf(p[c]);
+        y += LUMA_K[c] * copysignf(a <= 0.0031308f ? 12.92f * a :
+            1.055f * powf(a, 1.0f / 2.4f) - 0.055f, p[c]);
     }
+    *out = (pix_t)(y - LUMA_BIAS);
     return true;
 }
 
-static void gaussian_kernel(float k[9]) {
-    const float scale = -1.0f / (2.0f * 1.5f * 1.5f);
-    float sum = 0.0f;
-    for (int i = -4; i <= 4; i++) {
-        const float v = expf(scale * (float)(i * i));
-        k[i + 4] = v;
-        sum += v;
-    }
-    for (int i = 0; i < 9; i++) k[i] /= sum;
+#if USE_FP16_NEON
+#define NOINLINE __attribute__((noinline))
+#define FINLINE static inline __attribute__((always_inline))
+#define D16(x) vdupq_n_f16(x)
+#define D32(x) vdupq_n_f32(x)
+#define LD16(p) vld1q_f16(p)
+#define ST16(p, v) vst1q_f16(p, v)
+#define FMA(a, b, c) vfmaq_f16(a, b, c)
+typedef float16x8_t v8h;
+typedef float32x4_t v4f;
+
+static const float HA[2][5] = {
+    { 0.045013428f, 0.036102295f, 0.018524170f, 0.006092072f, 0.001286507f },
+    { 0.099487305f, 0.079772949f, 0.040954590f, 0.013465881f, 0.0f }
+};
+static const float HC[2][4] = {
+    { 0.800737403f, 0.411112291f, 0.135335284f, 0.028565500f },
+    { 0.800736971f, 0.411111909f, 0.135335283f, 0.0f }
+};
+static const float VK[2][5] = {
+    { 35.00726385f, 28.03162553f, 14.39191644f, 4.737718006f, 1.0f },
+    { 7.389056107f, 5.916690402f, 3.037728961f, 1.0f, 0.0f }
+};
+static const float C2K[2] = { 0.443408037f, 0.090778430f };
+
+static inline void pad_row(pix_t *r, int w) {
+    v8h vr = D16(r[w - 1]);
+    ST16(r - 8, D16(r[0])); ST16(r + w, vr); ST16(r + w + 8, vr);
 }
 
-static inline float sample_h(const float *const row, const int x,
-                             const int w)
-{
-    return row[iclip(x, 0, w - 1)];
-}
-
-static void convolve_h(const float *restrict row, float *restrict dst,
-                       const int w, const float k[9])
-{
-    float kloc[5];
-    for (int i = 0; i <= 4; i++) kloc[i] = k[4 + i];
-    int x = 0;
-    for (; x < imin(4, w); x++) {
-        float sum = kloc[0] * row[x];
-        for (int i = 1; i <= 4; i++)
-            sum += kloc[i] * (sample_h(row, x - i, w) +
-                              sample_h(row, x + i, w));
-        dst[x] = sum;
-    }
-    for (; x < w - 4; x++) {
-        float sum = kloc[0] * row[x];
-        for (int i = 1; i <= 4; i++)
-            sum += kloc[i] * (row[x - i] + row[x + i]);
-        dst[x] = sum;
-    }
-    for (; x < w; x++) {
-        float sum = kloc[0] * row[x];
-        for (int i = 1; i <= 4; i++)
-            sum += kloc[i] * (sample_h(row, x - i, w) +
-                              sample_h(row, x + i, w));
-        dst[x] = sum;
-    }
-}
-
-static void convolve_v(const ImageD *const in, float *restrict dst,
-                       const int y, const float k[9])
-{
-    const int w = in->width, h = in->height;
-    float kloc[5];
-    for (int i = 0; i <= 4; i++) kloc[i] = k[4 + i];
-    const float *restrict row = in->data + (size_t)y * w;
-    for (int x = 0; x < w; x++) {
-        float sum = kloc[0] * row[x];
-        for (int i = 1; i <= 4; i++) {
-            const int uy = iclip(y - i, 0, h - 1);
-            const int dy = iclip(y + i, 0, h - 1);
-            sum += kloc[i] * (in->data[(size_t)uy * w + x] +
-                              in->data[(size_t)dy * w + x]);
-        }
-        dst[x] = sum;
-    }
-}
-
-static void blur(const ImageD *const in, ImageD *const out,
-                 float *const tmp, const float k[9])
-{
-    out->width = in->width;
-    out->height = in->height;
-    for (int y = 0; y < in->height; y++) {
-        float *dst = out->data + (size_t)y * in->width;
-        convolve_v(in, tmp, y, k);
-        convolve_h(tmp, dst, in->width, k);
-    }
-}
-
-static void downsample_avg2(const ImageD src, ImageD *const out) {
-    const int ow = out->width, oh = out->height;
-    for (int y = 0; y < oh; y++) {
-        const int y0 = y * 2;
-        const int y1 = y0 + 1 < src.height ? y0 + 1 : y0;
-        const float *r0 = src.data + (size_t)y0 * src.width;
-        const float *r1 = src.data + (size_t)y1 * src.width;
-        float *dst = out->data + (size_t)y * ow;
-        for (int x = 0; x < ow; x++) {
-            const int x0 = x * 2;
-            const int x1 = x0 + 1 < src.width ? x0 + 1 : x0;
-            dst[x] = (r0[x0] + r0[x1] + r1[x0] + r1[x1]) * 0.25f;
+NOINLINE static void luma_pair_u8(const FmetricsImg *const im[2], size_t y,
+                                  pix_t *const out[2]) {
+    static const uint8_t kw[3] = { 77, 150, 29 };
+    const uint8_t *row[2] = { (const uint8_t *)im[0]->data + y * im[0]->stride,
+        (const uint8_t *)im[1]->data + y * im[1]->stride };
+    size_t x = 0, w = im[0]->width;
+    for (; x + 16 <= w; x += 16) for (int i = 0; i < 2; i++) {
+        uint8x16x3_t c = vld3q_u8(row[i] + x * 3);
+        for (int hi = 0; hi < 2; hi++) {
+            uint16x8_t v = vdupq_n_u16(0);
+            for (int ch = 0; ch < 3; ch++) v = vmlal_u8(v,
+                hi ? vget_high_u8(c.val[ch]) : vget_low_u8(c.val[ch]),
+                vdup_n_u8(kw[ch]));
+            ST16(out[i] + x + hi * 8, FMA(D16(-0.5f),
+                vcvtq_n_f16_u16(v, 8), D16(1.0f / 255.0f)));
         }
     }
-}
-
-static double msssim_score(ImageD *const img1, ImageD *const img2,
-                           ScratchBuffer *const scratch)
-{
-    ImageD mu1 = {0}, mu2 = {0}, tmp = {0};
-    ImageD sumsquared = {0}, sigma12 = {0};
-    if (!image_alloc(&mu1, img1->width, img1->height, scratch) ||
-        !image_alloc(&mu2, img1->width, img1->height, scratch) ||
-        !image_alloc(&tmp, img1->width, img1->height, scratch) ||
-        !image_alloc(&sumsquared, img1->width, img1->height, scratch) ||
-        !image_alloc(&sigma12, img1->width, img1->height, scratch))
-    {
-        return NAN;
+    for (; x < w; x++) for (int i = 0; i < 2; i++) {
+        float s = -0.5f;
+        for (int c = 0; c < 3; c++) s += LUMA_K[c] * row[i][x * 3 + c] / 255.0f;
+        out[i][x] = (pix_t)s;
     }
-    float *const blur_tmp = scratch_alloc(scratch,
-                                          (size_t)img1->width *
-                                          sizeof(*blur_tmp));
-    if (blur_tmp == NULL) return NAN;
+}
 
-    const double weights[5] = { 0.0448, 0.2856, 0.3001, 0.2363, 0.1333 };
-    const float c1 = 0.0001f, c2 = 0.0009f;
-    float kernel[9];
-    gaussian_kernel(kernel);
-
-    double log_msssim = 0.0, weights_used = 0.0;
-    for (int j = 0; j < 5; j++) {
-        const int sx = img1->width, sy = img1->height;
-        if (sx < 8 || sy < 8) break;
-
-        blur(img1, &mu1, blur_tmp, kernel);
-        blur(img2, &mu2, blur_tmp, kernel);
-
-        tmp.width = sx;
-        tmp.height = sy;
-        const size_t n = (size_t)sx * sy;
-        for (size_t i = 0; i < n; i++)
-            tmp.data[i] = img1->data[i] * img2->data[i];
-        blur(&tmp, &sigma12, blur_tmp, kernel);
-        for (size_t i = 0; i < n; i++) {
-            const float sum = img1->data[i] + img2->data[i];
-            tmp.data[i] = sum * sum;
+NOINLINE static bool luma_row_f32(const FmetricsImg *img, size_t y,
+                                  pix_t *restrict dst) {
+    const uint8_t *fr = (const uint8_t *)img->data + y * img->stride;
+    uint16x8_t uone = vdupq_n_u16(0x3c00u), ok = vdupq_n_u16(0xffffu);
+    size_t x = 0, w = img->width;
+    for (; x + 8 <= w; x += 8) {
+        float32x4x3_t a = fmetrics_load4(fr + x * 12);
+        float32x4x3_t b = fmetrics_load4(fr + x * 12 + 48);
+        v8h out = D16(-0.5f);
+        for (int c = 0; c < 3; c++) {
+            v8h v = vcvt_high_f16_f32(vcvt_f16_f32(a.val[c]), b.val[c]);
+            ok = vandq_u16(ok, vcleq_u16(vreinterpretq_u16_f16(v), uone));
+            v8h s = vsqrtq_f16(v);
+            v8h n = FMA(FMA(D16(0.130562f), v, D16(-0.080723f)),
+                s, D16(1.020406f));
+            v8h d = FMA(D16(0.007399f) + v, s, D16(0.063026f));
+            out = FMA(out, v * n * vrecpeq_f16(d), D16(LUMA_K[c]));
         }
-        blur(&tmp, &sumsquared, blur_tmp, kernel);
-
-        double ssim_sum = 0.0, cs_sum = 0.0;
-        const double norm = 1.0 / (double)n;
-        for (size_t i = 0; i < n; i++) {
-            const float m1 = mu1.data[i];
-            const float m2 = mu2.data[i];
-            const float m1m2 = m1 * m2;
-            const float m1sq = m1 * m1;
-            const float m2sq = m2 * m2;
-            const float s12 = sigma12.data[i] - m1m2;
-            const float l_num = 2.0f * m1m2 + c1;
-            const float l_den = m1sq + m2sq + c1;
-            const float cs_num = 2.0f * s12 + c2;
-            const float cs_den = sumsquared.data[i] -
-                                 2.0f * sigma12.data[i] - m1sq - m2sq + c2;
-            const float cs = cs_num / cs_den;
-            ssim_sum += (l_num / l_den) * cs;
-            cs_sum += cs;
-        }
-
-        const bool last = j == 4 || sx / 2 < 8 || sy / 2 < 8;
-        const double contribution =
-            fmax(1e-10, (last ? ssim_sum : cs_sum) * norm);
-        log_msssim += weights[j] * log(contribution);
-        weights_used += weights[j];
-        if (last) break;
-
-        const ImageD src1 = *img1, src2 = *img2;
-        img1->width = (sx + 1) >> 1;
-        img1->height = (sy + 1) >> 1;
-        img2->width = img1->width;
-        img2->height = img1->height;
-        downsample_avg2(src1, img1);
-        downsample_avg2(src2, img2);
+        ST16(dst + x, out);
     }
-
-    if (weights_used <= 0.0) return 0.0;
-    return exp(log_msssim / weights_used);
+    if (vminvq_u16(ok) != 0xffffu) x = 0;
+    for (; x < w; x++) if (!f32_luma_px(fr + x * 12, dst + x)) return false;
+    return true;
 }
 
-static size_t msssim_scratch_size(const uint32_t w, const uint32_t h) {
-    return (size_t)w * h * sizeof(float) * 7 +
-           (size_t)w * sizeof(float) + 4096;
+FINLINE v8h hblur_l(const pix_t *p, int x, v8h c, const v8h k[5], bool t7) {
+    v8h o = c * k[0];
+    for (int i = 1; i <= (t7 ? 3 : 4); i++)
+        o = FMA(o, LD16(p + x - i) + LD16(p + x + i), k[i]);
+    return o;
+}
+#define VX(M, C, N, K) (vextq_f16(M, C, 8 - (K)) + vextq_f16(C, N, K))
+FINLINE v8h hblur_v(v8h m, v8h c, v8h n, const v8h k[4], bool t7) {
+    v8h o = FMA(FMA(FMA(c, VX(m, c, n, 1), k[0]), VX(m, c, n, 2), k[1]),
+        VX(m, c, n, 3), k[2]);
+    return t7 ? o : FMA(o, VX(m, c, n, 4), k[3]);
+}
+#undef VX
+FINLINE void hblur4_core(const pix_t *restrict a, const pix_t *restrict b,
+                         pix_t *restrict dst, int s, bool tap7) {
+    v8h ak[5], ck[4];
+    for (int i = 0; i < 5; i++) ak[i] = D16(HA[tap7][i]);
+    for (int i = 0; i < 4; i++) ck[i] = D16(HC[tap7][i]);
+    v8h a0 = LD16(a - 8), a1 = LD16(a), b0 = LD16(b - 8), b1 = LD16(b);
+    v8h c0 = a0 * b0, c1 = a1 * b1, t0 = a0 - b0, t1 = a1 - b1;
+    v8h d0 = t0 * t0, d1 = t1 * t1;
+#if defined(__clang__)
+#pragma clang loop unroll_count(2)
+#endif
+    for (int x = 0; x < s; x += 8) {
+        v8h an = LD16(a + x + 8), bn = LD16(b + x + 8);
+        v8h cn = an * bn, df = an - bn, dn = df * df;
+        ST16(dst + x * 4, hblur_l(a, x, a1, ak, tap7));
+        ST16(dst + x * 4 + 8, hblur_l(b, x, b1, ak, tap7));
+        ST16(dst + x * 4 + 16, hblur_v(c0, c1, cn, ck, tap7));
+        ST16(dst + x * 4 + 24, hblur_v(d0, d1, dn, ck, tap7));
+        a1 = an; b1 = bn; c0 = c1; c1 = cn; d0 = d1; d1 = dn;
+    }
+}
+NOINLINE static void hblur4_7(const pix_t *restrict a, const pix_t *restrict b,
+    pix_t *restrict d, int s) { hblur4_core(a, b, d, s, true); }
+NOINLINE static void hblur4_9(const pix_t *restrict a, const pix_t *restrict b,
+    pix_t *restrict d, int s) { hblur4_core(a, b, d, s, false); }
+
+#define V4A(O, J) do { \
+    const int d = p - (J) - rad; \
+    if (d == -rad) (O) = t; else if (d == rad) (O) += t; \
+    else if (d > -rad && d < rad) (O) = FMA((O), t, kv[d < 0 ? -d : d]); \
+} while (0)
+FINLINE void vblur4_ch(const pix_t *const *r, size_t o, size_t c,
+                       const v8h kv[4], int rad, v8h out[4]) {
+    v8h o0, o1, o2, o3;
+    for (int p = 0; p < 2 * rad + 4; p++) {
+        v8h t = LD16(r[p] + o + c);
+        V4A(o0, 0); V4A(o1, 1); V4A(o2, 2); V4A(o3, 3);
+    }
+    out[0] = o0; out[1] = o1; out[2] = o2; out[3] = o3;
+}
+#undef V4A
+FINLINE double vblur4_core(const pix_t *const *r, int wn, bool tap7) {
+    const int rad = tap7 ? 3 : 4;
+    v8h kv[4], vc2 = D16(C2K[tap7]), v2 = D16(2.0f);
+    for (int k = 0; k < 4; k++) kv[k] = D16(VK[tap7][k]);
+    v4f acc = D32(0.0f);
+    for (int xb = 0; xb < wn; xb += 256) {
+        v8h hacc = D16(0.0f);
+        for (int x = xb, xe = imin(xb + 256, wn); x < xe; x += 8) {
+            const size_t o = (size_t)x * 4;
+            v8h ch[3][4], d2[4], cn[4], md[4];
+            for (int c = 0; c < 3; c++)
+                vblur4_ch(r, o, (size_t)c * 8, kv, rad, ch[c]);
+            for (int j = 0; j < 4; j++) {
+                cn[j] = FMA(vc2, v2, vfmsq_f16(ch[2][j], ch[0][j], ch[1][j]));
+                md[j] = ch[0][j] - ch[1][j];
+            }
+            vblur4_ch(r, o, 24, kv, rad, d2);
+            for (int j = 0; j < 4; j++) {
+                v8h dv = vfmsq_f16(d2[j], md[j], md[j]);
+                hacc = FMA(hacc, dv, vrecpeq_f16(vmaxq_f16(cn[j] + dv, vc2)));
+            }
+        }
+        acc += vcvt_f32_f16(vget_low_f16(hacc)) +
+            vcvt_f32_f16(vget_high_f16(hacc));
+    }
+    return (double)vaddvq_f32(acc);
+}
+NOINLINE static double vblur4_7(const pix_t *const r[10], int wn)
+{ return vblur4_core(r, wn, true); }
+NOINLINE static double vblur4_9(const pix_t *const r[12], int wn)
+{ return vblur4_core(r, wn, false); }
+
+static void vblur(Scale *sc, int oy, int ny) {
+    const pix_t *rr[12];
+    for (int k = 0; k < ny + 8; k++) rr[k] = ring_row(sc, oy + k - 4);
+    int x0 = 0;
+    if (ny == 4 && !sc->last) {
+        const int wn = sc->w & ~7;
+        sc->sum += (double)(wn * 4) -
+            (sc->fast7 ? vblur4_7(rr + 1, wn) : vblur4_9(rr, wn));
+        if ((x0 = wn) == sc->w) return;
+    }
+    static const uint32_t i32[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    v8h kv[5];
+    for (int k = 0; k < 5; k++) kv[k] = D16(VK[sc->fast7][k]);
+    v4f acc = D32(0), vc2 = D32(C2K[sc->fast7]), f2 = D32(2);
+    for (int i = 0; i < ny; i++) for (int x = x0; x < sc->w; x += 8) {
+        const int rem = sc->w - x;
+        v8h v[4];
+        for (int c = 0; c < 4; c++) {
+            const size_t co = (size_t)(x * 4 + c * 8);
+            v[c] = LD16(rr[i + 4] + co) * kv[0];
+            for (int k = 1; k <= 4; k++) v[c] = FMA(v[c],
+                LD16(rr[i + 4 - k] + co) + LD16(rr[i + 4 + k] + co), kv[k]);
+        }
+        for (int hi = 0; hi < 2 && hi * 4 < rem; hi++) {
+            v4f f[4], s;
+            for (int c = 0; c < 4; c++) f[c] = vcvt_f32_f16(
+                hi ? vget_high_f16(v[c]) : vget_low_f16(v[c]));
+            v4f md = f[0] - f[1], md2 = md * md;
+            v4f cn = vc2 + f2 * (f[2] - f[0] * f[1]);
+            v4f dv = f[3] - md2, cd = cn + dv;
+            if (!sc->last) s = D32(1) - dv * vrecpeq_f32(vmaxq_f32(cd, vc2));
+            else {
+                v4f hf = D32(11.09811033f);
+                v4f ln = D32(0.049267560f) + f2 * ((f[0] + hf) * (f[1] + hf));
+                s = (ln * cn) / ((ln + md2) * cd);
+            }
+            if (rem < 8) s = vbslq_f32(vcltq_u32(vld1q_u32(i32 + hi * 4),
+                vdupq_n_u32((uint32_t)rem)), s, D32(0));
+            acc += s;
+        }
+    }
+    sc->sum += (double)vaddvq_f32(acc);
 }
 
-FmetricsErr fmetrics_msssim_cmp(FmetricsWorkspace *const workspace,
-                                const FmetricsImg *const reference,
-                                const FmetricsImg *const distorted,
-                                double *const result)
-{
-    const FmetricsErr valid = validate_pair(reference, distorted, result);
-    if (valid != FMETRICS_OK) return valid;
-    if (workspace == NULL) return FMETRICS_ERR_INVALID_ARGUMENT;
+static void downsample_row(const pix_t *restrict r0, const pix_t *restrict r1,
+                           pix_t *restrict dst, int ow, int os) {
+    for (int x = 0; x < os; x += 8) {
+        v8h s0 = LD16(r0 + x * 2) + LD16(r1 + x * 2);
+        v8h s1 = LD16(r0 + x * 2 + 8) + LD16(r1 + x * 2 + 8);
+        ST16(dst + x, vpaddq_f16(s0, s1) * D16(0.25f));
+    }
+    pad_row(dst, ow);
+}
+#else
+static const float K[5] = {
+    0.266559975f, 0.213444542f, 0.109586082f, 0.036074970f, 0.007614419f
+};
+static inline void pad_row(pix_t *r, int w) {
+    for (int x = -4; x < 0; x++) r[x] = r[0];
+    for (int x = 0; x < 8; x++) r[w + x] = r[w - 1];
+}
+static bool luma_row_f32(const FmetricsImg *img, size_t y, pix_t *dst) {
+    const uint8_t *fr = (const uint8_t *)img->data + y * img->stride;
+    for (size_t x = 0; x < img->width; x++)
+        if (!f32_luma_px(fr + x * 12, dst + x)) return false;
+    return true;
+}
+static void hblur4_9(const float *restrict a, const float *restrict b,
+                     float *restrict dst, int s) {
+    for (int x = 0; x < s; x++) {
+        float v[4] = { 0, 0, 0, 0 };
+        for (int i = -4; i <= 4; i++) {
+            const float k = K[i < 0 ? -i : i];
+            const float ax = a[x + i], bx = b[x + i], d = ax - bx;
+            v[0] += k * ax; v[1] += k * bx;
+            v[2] += k * ax * bx; v[3] += k * d * d;
+        }
+        for (int c = 0; c < 4; c++) dst[c * s + x] = v[c];
+    }
+}
+static void vblur(Scale *sc, int oy, int ny) {
+    const float *rr[12];
+    for (int k = 0; k < ny + 8; k++) rr[k] = ring_row(sc, oy + k - 4);
+    double sum = 0.0;
+    for (int i = 0; i < ny; i++) for (int x = 0; x < sc->w; x++) {
+        float v[4] = { 0, 0, 0, 0 };
+        for (int c = 0; c < 4; c++) for (int k = 0; k < 9; k++)
+            v[c] += K[k < 4 ? 4 - k : k - 4] * rr[i + k][c * sc->s + x];
+        const float m12 = v[0] * v[1], md = v[0] - v[1], md2 = md * md;
+        const float cn = 2.0f * (v[2] - m12) + 0.0009f;
+        const float cd = cn + (v[3] - md2), ln = 2.0f * m12 + 0.0001f;
+        sum += sc->last ? (ln * cn) / ((ln + md2) * cd) : cn / cd;
+    }
+    sc->sum += sum;
+}
+static void downsample_row(const float *restrict r0, const float *restrict r1,
+                           float *restrict dst, int ow, int os) {
+    (void)os;
+    for (int x = 0; x < ow; x++) dst[x] = (r0[x * 2] + r0[x * 2 + 1] +
+        r1[x * 2] + r1[x * 2 + 1]) * 0.25f;
+    pad_row(dst, ow);
+}
+#endif
 
-    const size_t scratch_size = msssim_scratch_size(reference->width,
-                                                   reference->height);
-    if (!workspace_reserve(workspace, scratch_size))
+static void push_scale(Scale *sc) {
+    const int y = sc->y, cur = y & 1;
+    pix_t *dst = ring_row(sc, y);
+#if USE_FP16_NEON
+    if (sc->fast7) hblur4_7(sc->row[0][cur], sc->row[1][cur], dst, sc->s);
+    else
+#endif
+    hblur4_9(sc->row[0][cur], sc->row[1][cur], dst, sc->s);
+    if (sc->next && ((y & 1) || y == sc->h - 1)) {
+        Scale *nx = sc->next;
+        for (int k = 0; k < 2; k++) downsample_row(sc->row[k][0],
+            sc->row[k][cur], nx->row[k][nx->y & 1], nx->w, nx->s);
+        push_scale(nx);
+    }
+    const int lim = ++sc->y == sc->h ? sc->h : y - 3;
+    while (sc->oy + 4 <= lim) { vblur(sc, sc->oy, 4); sc->oy += 4; }
+    if (sc->y == sc->h && sc->oy < sc->h) vblur(sc, sc->oy, sc->h - sc->oy);
+}
+
+FmetricsErr fmetrics_msssim_cmp(FmetricsWorkspace *const ws,
+    const FmetricsImg *const ref, const FmetricsImg *const dst,
+    double *const res) {
+    if (!res || !ref || !dst || !ref->data || !dst->data)
+        return FMETRICS_ERR_INVALID_ARGUMENT;
+    const FmetricsImg *im[2] = { ref, dst };
+    for (int i = 0; i < 2; i++) {
+        FmetricsErr err = fmetrics_rgb_layout(im[i]);
+        if (err) return err;
+    }
+    if (ref->width != dst->width || ref->height != dst->height)
+        return FMETRICS_ERR_DIMENSION_MISMATCH;
+    if (ref->width < 8 || ref->height < 8)
+        return FMETRICS_ERR_IWSSIM_IMG_TOO_SMALL;
+    const bool hdr = ref->hdr || dst->hdr;
+    if (!ws || (hdr && (fmetrics_validate_rgb(ref) != FMETRICS_OK ||
+                        fmetrics_validate_rgb(dst) != FMETRICS_OK)))
+        return FMETRICS_ERR_INVALID_ARGUMENT;
+    if ((size_t)ref->width > (SIZE_MAX - 16384) / 512)
         return FMETRICS_ERR_OUT_OF_MEMORY;
-    ScratchBuffer *const scratch = &workspace->scratch;
-
-    ImageD img1 = {0}, img2 = {0};
-    const bool hdr = reference->hdr || distorted->hdr;
-    if (!load_luma(reference, &img1, scratch, hdr) ||
-        !load_luma(distorted, &img2, scratch, hdr))
-    {
+    Scale sc[5] = {0};
+    int sw = (int)ref->width, sh = (int)ref->height, n = 0;
+    size_t sz = 4160;
+    do {
+        const int s = (sw + ALIGN_W - 1) & ~(ALIGN_W - 1);
+        const bool last = n == 4 || sw / 2 < 8 || sh / 2 < 8;
+        sc[n] = (Scale){ .w = sw, .h = sh, .s = s, .last = last,
+            .fast7 = !n && !last };
+        sz += ((size_t)(RING_H + 1) * (size_t)s + 24) * 4 * sizeof(pix_t) + 320;
+        sw = (sw + 1) >> 1; sh = (sh + 1) >> 1;
+    } while (!sc[n++].last);
+    const size_t fsz = (size_t)(sc[0].s + 16) * sizeof(float);
+    float *ftmp;
+    if (!workspace_reserve(ws, sz + fsz) ||
+        !(ftmp = scratch_alloc(&ws->scratch, fsz)))
         return FMETRICS_ERR_OUT_OF_MEMORY;
+    for (int j = 0; j < n; j++) {
+        const size_t s = (size_t)sc[j].s;
+        if (!(sc[j].ring = scratch_alloc(&ws->scratch,
+            ((RING_H + 1) * s + 24) * 4 * sizeof(pix_t))))
+            return FMETRICS_ERR_OUT_OF_MEMORY;
+        pix_t *rbuf = sc[j].ring + RING_H * s * 4 + 8;
+        for (int p = 0; p < 4; p++)
+            sc[j].row[p >> 1][p & 1] = rbuf + (size_t)p * (s + 24);
+        if (j) sc[j - 1].next = &sc[j];
     }
-
-    const double score = msssim_score(&img1, &img2, scratch);
-    if (isnan(score)) return FMETRICS_ERR_OUT_OF_MEMORY;
-    *result = fclip(score, 0.0, 1.0);
+    for (uint32_t y = 0; y < ref->height; y++) {
+        pix_t *out[2] = { sc[0].row[0][y & 1], sc[0].row[1][y & 1] };
+#if USE_FP16_NEON
+        if (!hdr && !fmetrics_is_linear(ref) && !fmetrics_is_linear(dst))
+            luma_pair_u8(im, y, out);
+        else
+#endif
+        for (int i = 0; i < 2; i++) {
+            if (!hdr && fmetrics_is_linear(im[i])) {
+                if (!luma_row_f32(im[i], y, out[i]))
+                    return FMETRICS_ERR_INVALID_ARGUMENT;
+            } else {
+                fmetrics_luma_row(im[i], y, ftmp, 1.0f / 255.0f, hdr);
+                for (size_t x = 0; x < im[i]->width; x++)
+                    out[i][x] = (pix_t)(ftmp[x] - LUMA_BIAS);
+            }
+        }
+        for (int i = 0; i < 2; i++) pad_row(out[i], sc[0].w);
+        push_scale(&sc[0]);
+    }
+    static const double W[5] = { 0.0448, 0.2856, 0.3001, 0.2363, 0.1333 };
+    double ls = 0.0, ws_sum = 0.0;
+    for (int j = 0; j < n; j++) {
+        if (!fmetrics_finite(sc[j].sum)) return FMETRICS_ERR_INVALID_ARGUMENT;
+        ls += W[j] * log(fmax(1e-10, sc[j].sum / ((double)sc[j].w * sc[j].h)));
+        ws_sum += W[j];
+    }
+    *res = fclip(exp(ls / ws_sum), 0.0, 1.0);
     return FMETRICS_OK;
 }

@@ -2,34 +2,98 @@
 #define FMETRICS_COLOR_H
 
 #include "../fmetrics.h"
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+
+static inline float32x4x3_t fmetrics_load4(const uint8_t *p) {
+    if (!((uintptr_t)p % _Alignof(float))) return vld3q_f32((const float *)p);
+    float rgb[12];
+    memcpy(rgb, p, sizeof(rgb));
+    return vld3q_f32(rgb);
+}
+#endif
+
+static inline bool fmetrics_finite(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    volatile uint64_t raw = bits;
+    return ((raw >> 52) & 2047) != 2047;
+}
 
 static inline bool fmetrics_is_linear(const FmetricsImg *img) {
     return img->format == FMETRICS_PIX_FMT_RGB_FLOAT &&
         img->colorspace == FMETRICS_COLORSPACE_LINEAR_SRGB;
 }
 
-static inline FmetricsErr fmetrics_validate_rgb(const FmetricsImg *img) {
+static inline FmetricsErr fmetrics_rgb_layout(const FmetricsImg *img) {
     const bool linear = fmetrics_is_linear(img);
     if (!linear && !(img->format == FMETRICS_PIX_FMT_RGB_UINT8 &&
         img->colorspace == FMETRICS_COLORSPACE_SRGB))
         return FMETRICS_ERR_UNSUPPORTED_FORMAT;
-    if (img->stride < (size_t)img->width * (linear ? 12 : 3))
+    if (!img->width || !img->height || img->width > (INT_MAX - 128) / 4 ||
+        img->height > INT_MAX / 2 - 2 ||
+        img->width > img->stride / (linear ? 12u : 3u) ||
+        img->height > SIZE_MAX / img->stride)
         return FMETRICS_ERR_INVALID_ARGUMENT;
-    if (linear) for (uint32_t y = 0; y < img->height; y++) {
+    return FMETRICS_OK;
+}
+
+static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
+                                                   uint32_t limit) {
+    FmetricsErr err = fmetrics_rgb_layout(img);
+    if (err || !fmetrics_is_linear(img)) return err;
+    for (uint32_t y = 0; y < img->height; y++) {
         const uint8_t *row = (const uint8_t *)img->data +
             (size_t)y * img->stride;
-        for (size_t x = 0; x < (size_t)img->width * 3; x++) {
+        const size_t n = (size_t)img->width * 3;
+        size_t x = 0;
+#if defined(__ARM_NEON)
+        uint32x4_t acc[4] = {0};
+        for (; x + 16 <= n; x += 16) for (int k = 0; k < 4; k++) {
+            uint8x16_t v = vld1q_u8(row + x * 4 + k * 16);
+            acc[k] = vmaxq_u32(acc[k], vshlq_n_u32(vreinterpretq_u32_u8(v), 1));
+        }
+        uint32x4_t peak = vmaxq_u32(vmaxq_u32(acc[0], acc[1]),
+                                    vmaxq_u32(acc[2], acc[3]));
+        for (; x + 4 <= n; x += 4) {
+            uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(row + x * 4));
+            peak = vmaxq_u32(peak, vshlq_n_u32(v, 1));
+        }
+        if ((vmaxvq_u32(peak) >> 1) >= limit)
+            return FMETRICS_ERR_INVALID_ARGUMENT;
+#endif
+        for (; x < n; x++) {
             uint32_t bits;
             memcpy(&bits, row + x * sizeof(float), sizeof(bits));
-            if ((bits & 0x7f800000u) == 0x7f800000u)
+            if ((bits & 0x7fffffffu) >= limit)
                 return FMETRICS_ERR_INVALID_ARGUMENT;
         }
     }
     return FMETRICS_OK;
+}
+
+static inline FmetricsErr fmetrics_validate_rgb(const FmetricsImg *img) {
+    return fmetrics_validate_limit(img, 0x7f800000u);
+}
+
+static inline FmetricsErr fmetrics_validate_rgb_sum4(const FmetricsImg *img) {
+    return fmetrics_validate_limit(img, 0x7e800000u);
+}
+
+static inline bool fmetrics_same_pixels(const FmetricsImg *a,
+                                        const FmetricsImg *b) {
+    if (a->format != b->format) return false;
+    size_t bytes = (size_t)a->width * (fmetrics_is_linear(a) ? 12 : 3);
+    for (size_t y = 0; y < a->height; y++)
+        if (memcmp((const uint8_t *)a->data + y * a->stride,
+                   (const uint8_t *)b->data + y * b->stride, bytes))
+            return false;
+    return true;
 }
 
 static inline float fmetrics_srgb_linear(const float v) {
@@ -70,6 +134,78 @@ static inline float fmetrics_pq_luma(const FmetricsImg *img,
     const double p = pow(luminance / 10000.0, 2610.0 / 16384.0);
     return (float)pow((3424.0 / 4096.0 + 2413.0 / 128.0 * p) /
                       (1.0 + 2392.0 / 128.0 * p), 2523.0 / 32.0);
+}
+
+#if defined(__ARM_NEON)
+static inline float32x4_t fmetrics_pow4_pos(const float32x4_t x,
+                                            const float p)
+{
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const int32x4_t bi = vreinterpretq_s32_f32(
+        vmaxq_f32(x, vdupq_n_f32(1e-30f)));
+    const int32x4_t ei = vshrq_n_s32(vsubq_s32(bi, vdupq_n_s32(0x3f3504f3)),
+                                     23);
+    const float32x4_t m = vreinterpretq_f32_s32(
+        vsubq_s32(bi, vshlq_n_s32(ei, 23)));
+    const float32x4_t t = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
+    const float32x4_t t2 = vmulq_f32(t, t);
+    float32x4_t lp = vfmaq_f32(vdupq_n_f32(0.2f), t2, vdupq_n_f32(1.0f / 7));
+    lp = vfmaq_f32(one, t2, vfmaq_f32(vdupq_n_f32(1.0f / 3), t2, lp));
+    const float32x4_t y = vmulq_f32(vfmaq_f32(vcvtq_f32_s32(ei),
+        vmulq_f32(vdupq_n_f32(2.88539008178f), t), lp), vdupq_n_f32(p));
+    const float32x4_t kf = vrndnq_f32(y);
+    const float32x4_t u = vmulq_f32(vsubq_f32(y, kf),
+                                    vdupq_n_f32(0.69314718056f));
+    float32x4_t ep = vfmaq_f32(vdupq_n_f32(1.0f / 120), u,
+                               vdupq_n_f32(1.0f / 720));
+    ep = vfmaq_f32(vdupq_n_f32(1.0f / 6), u,
+                   vfmaq_f32(vdupq_n_f32(1.0f / 24), u, ep));
+    ep = vfmaq_f32(one, u, vfmaq_f32(one, u,
+                   vfmaq_f32(vdupq_n_f32(0.5f), u, ep)));
+    const float32x4_t r = vreinterpretq_f32_s32(vaddq_s32(
+        vreinterpretq_s32_f32(ep), vshlq_n_s32(vcvtq_s32_f32(kf), 23)));
+    return vbslq_f32(vcgtq_f32(x, vdupq_n_f32(0.0f)), r, vdupq_n_f32(0.0f));
+}
+#endif
+
+static inline void fmetrics_luma_row(const FmetricsImg *const img,
+                                     const size_t y, float *const dst,
+                                     const float scale, const bool hdr)
+{
+    const size_t w = img->width;
+    const uint8_t *const row = (const uint8_t *)img->data + y * img->stride;
+    size_t x = 0;
+    if (!hdr) {
+        if (!fmetrics_is_linear(img)) {
+            const float kr = 0.299f * scale, kg = 0.587f * scale;
+            const float kb = 0.114f * scale;
+            for (; x < w; x++) dst[x] = kr * row[x * 3] +
+                kg * row[x * 3 + 1] + kb * row[x * 3 + 2];
+        } else for (; x < w; x++)
+            dst[x] = (float)(fmetrics_sdr_luma(img, x, y) * scale);
+        return;
+    }
+    const float hscale = 255.0f * scale;
+#if defined(__ARM_NEON)
+    if (fmetrics_is_linear(img)) {
+        for (; x + 4 <= w; x += 4) {
+            const float32x4x3_t c = fmetrics_load4(row + x * 12);
+            float32x4_t l = vmulq_f32(vdupq_n_f32(0.2126f * 0.0203f), c.val[0]);
+            l = vfmaq_f32(l, vdupq_n_f32(0.7152f * 0.0203f), c.val[1]);
+            l = vmaxq_f32(vdupq_n_f32(0.0f),
+                vfmaq_f32(l, vdupq_n_f32(0.0722f * 0.0203f), c.val[2]));
+            const float32x4_t p = fmetrics_pow4_pos(l, 2610.0f / 16384.0f);
+            const float32x4_t q = vdivq_f32(
+                vfmaq_f32(vdupq_n_f32(3424.0f / 4096.0f),
+                          vdupq_n_f32(2413.0f / 128.0f), p),
+                vfmaq_f32(vdupq_n_f32(1.0f),
+                          vdupq_n_f32(2392.0f / 128.0f), p));
+            vst1q_f32(dst + x, vmulq_f32(vdupq_n_f32(hscale),
+                fmetrics_pow4_pos(q, 2523.0f / 32.0f)));
+        }
+    }
+#endif
+    for (; x < w; x++) dst[x] = hscale * fmetrics_pq_luma(img, x, y);
 }
 
 #endif

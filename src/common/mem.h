@@ -60,8 +60,9 @@ static inline bool workspace_reserve(struct FmetricsWorkspace *const w,
 static inline void *scratch_alloc(ScratchBuffer *const s,
                                   const size_t byte_count)
 {
+    if (!s->data || s->offset > SIZE_MAX - 63) return NULL;
     size_t aligned = (s->offset + 63) & ~(size_t)63;
-    if (aligned + byte_count > s->size) return NULL;
+    if (aligned > s->size || byte_count > s->size - aligned) return NULL;
     void *ptr = (char *)s->data + aligned;
     s->offset = aligned + byte_count;
     return ptr;
@@ -81,6 +82,8 @@ static bool image_alloc(ImageD *const im, const int width, const int height,
                         ScratchBuffer *const scratch)
 {
     if (width <= 0 || height <= 0) return false;
+    if ((size_t)width > SIZE_MAX / sizeof(float) / (size_t)height)
+        return false;
     const size_t pixels = (size_t)width * (size_t)height;
     im->data = (float*)scratch_alloc(scratch, pixels * sizeof(*im->data));
     if (im->data == NULL) return false;

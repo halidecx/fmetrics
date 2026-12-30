@@ -1,468 +1,1031 @@
+#include "../common/srgb.h"
 #include "../common/mem.h"
 #include "../common/color.h"
 #include "../common/util.h"
-#include <limits.h>
+#define FINL static inline __attribute__((always_inline))
+#define FNOI static __attribute__((noinline))
+#if FM_NEON
+#include <arm_neon.h>
+typedef float32x4_t vf4;
+#define F4(x) vdupq_n_f32(x)
+#endif
+#if FM_NEON && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#define S2_FP16 1
+typedef __fp16 f16;
+typedef float16x8_t vh8;
+#define H8(x) vdupq_n_f16((f16)(x))
+#else
+#define S2_FP16 0
+#endif
+#define VBLUR_Q(L, I, A) do { \
+    L(0); I(0); L(1); A(0, 3); I(1); L(2); A(0, 2); A(1, 3); I(2); L(3); \
+    A(0, 1); A(1, 2); A(2, 3); I(3); L(4); A(0, 0); A(1, 1); A(2, 2); A(3, 3); \
+    L(5); A(0, 1); A(1, 0); A(2, 1); A(3, 2); L(6); A(0, 2); A(1, 1); A(2, 0); \
+    A(3, 1); L(7); A(0, 3); A(1, 2); A(2, 1); A(3, 0); L(8); A(0, 4); A(1, 3); \
+    A(2, 2); A(3, 1); L(9); A(1, 4); A(2, 3); A(3, 2); L(10); A(2, 4); \
+    A(3, 3); L(11); A(3, 4); } while (0)
 
 static const double weight[108] = {
-    0.0,
-    0.0007376606707406586,
-    0.0,
-    0.0,
-    0.0007793481682867309,
-    0.0,
-    0.0,
-    0.0004371155730107379,
-    0.0,
-    1.1041726426657346,
-    0.00066284834129271,
-    0.00015231632783718752,
-    0.0,
-    0.0016406437456599754,
-    0.0,
-    1.8422455520539298,
-    11.441172603757666,
-    0.0,
-    0.0007989109436015163,
-    0.000176816438078653,
-    0.0,
-    1.8787594979546387,
-    10.94906990605142,
-    0.0,
-    0.0007289346991508072,
-    0.9677937080626833,
-    0.0,
-    0.00014003424285435884,
-    0.9981766977854967,
-    0.00031949755934435053,
-    0.0004550992113792063,
-    0.0,
-    0.0,
-    0.0013648766163243398,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    7.466890328078848,
-    0.0,
-    17.445833984131262,
-    0.0006235601634041466,
-    0.0,
-    0.0,
-    6.683678146179332,
-    0.00037724407979611296,
-    1.027889937768264,
-    225.20515300849274,
-    0.0,
-    0.0,
-    19.213238186143016,
-    0.0011401524586618361,
-    0.001237755635509985,
-    176.39317598450694,
-    0.0,
-    0.0,
-    24.43300999870476,
-    0.28520802612117757,
-    0.0004485436923833408,
-    0.0,
-    0.0,
-    0.0,
-    34.77906344483772,
-    44.835625328877896,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0008680556573291698,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0005313191874358747,
-    0.0,
-    0.00016533814161379112,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0004179171803251336,
-    0.0017290828234722833,
-    0.0,
-    0.0020827005846636437,
-    0.0,
-    0.0,
-    8.826982764996862,
-    23.19243343998926,
-    0.0,
-    95.1080498811086,
-    0.9863978034400682,
-    0.9834382792465353,
-    0.0012286405048278493,
-    171.2667255897307,
-    0.9807858872435379,
-    0.0,
-    0.0,
-    0.0,
-    0.0005130064588990679,
-    0.0,
-    0.00010854057858411537,
-};
-
+    0, 0.0007376606707406586, 0, 0, 0.0007793481682867309, 0, 0,
+    0.0004371155730107379, 0, 1.1041726426657346, 0.00066284834129271,
+    0.00015231632783718752, 0, 0.0016406437456599754, 0, 1.8422455520539298,
+    11.441172603757666, 0, 0.0007989109436015163, 0.000176816438078653, 0,
+    1.8787594979546387, 10.94906990605142, 0, 0.0007289346991508072,
+    0.9677937080626833, 0, 0.00014003424285435884, 0.9981766977854967,
+    0.00031949755934435053, 0.0004550992113792063, 0, 0, 0.0013648766163243398,
+    0, 0, 0, 0, 0, 7.466890328078848, 0, 17.445833984131262,
+    0.0006235601634041466, 0, 0, 6.683678146179332, 0.00037724407979611296,
+    1.027889937768264, 225.20515300849274, 0, 0, 19.213238186143016,
+    0.0011401524586618361, 0.001237755635509985, 176.39317598450694, 0, 0,
+    24.43300999870476, 0.28520802612117757, 0.0004485436923833408, 0, 0, 0,
+    34.77906344483772, 44.835625328877896, 0, 0, 0, 0, 0, 0, 0, 0,
+    0.0008680556573291698, 0, 0, 0, 0, 0, 0.0005313191874358747, 0,
+    0.00016533814161379112, 0, 0, 0, 0, 0, 0.0004179171803251336,
+    0.0017290828234722833, 0, 0.0020827005846636437, 0, 0, 8.826982764996862,
+    23.19243343998926, 0, 95.1080498811086, 0.9863978034400682,
+    0.9834382792465353, 0.0012286405048278493, 171.2667255897307,
+    0.9807858872435379, 0, 0, 0, 0.0005130064588990679, 0,
+    0.00010854057858411537};
+static const float K32[5] = {
+    0.2665599883f, 0.2134445459f, 0.1095860824f, 0.0360749699f, 0.0076144189f};
 typedef struct Plane {
-    bool ssim, edge;
-    float *ring[6];
-    double sum[6];
+    bool ssim, edge, fp16; int mode, wp, raw_stride;
+    void *ring_h, *raw[2]; double sum[6];
 } Plane;
-
 typedef struct Scale {
-    int w, h, y, level;
-    float *row, *pair, *tmp, *error;
-    Plane plane[3];
-    struct Scale *next;
+    int w, h, y, my, level; bool row_fp16, signed_rgb; float y_shift, *error;
+    void *row, *pair; Plane plane[3]; struct Scale *next;
 } Scale;
-
+static inline void *raw_row(const Plane *p, int img, int slot)
+{ return (char *)p->raw[img] + (size_t)slot * p->raw_stride * (2 << !p->fp16); }
+static inline void *ring_row(const Plane *p, int slot) {
+    return (char *)p->ring_h +
+        (size_t)slot * p->wp * (p->ssim ? 4 : 2) * (2 << !p->fp16);
+}
+static inline int reflect(int x, int n)
+{ return x < 0 ? -x : x >= n ? 2 * n - 2 - x : x; }
 static inline float root(float x) {
-    x = fmaxf(x, 1e-12f);
-    uint32_t bits;
-    memcpy(&bits, &x, sizeof(bits));
-    bits = 0x54a21d2au - bits / 3;
-    float r;
-    memcpy(&r, &bits, sizeof(r));
-    const float a = x / 3.0f;
-    for (int i = 0; i < 2; i++) {
-        const float r2 = r * r;
-        r = 1.3333333333333333f * r - a * (r2 * r2);
-    }
-    const float r2 = r * r;
-    r += (r - x * r2 * r2) / 3.0f;
-    return x * r * r - 0.15595420055f;
+    x = fmaxf(x, 1e-12f); uint32_t b; float y;
+    memcpy(&b, &x, 4); b = 0x2a511000u + b / 3; memcpy(&y, &b, 4);
+    float y3 = y * y * y; return y * (y3 + 2.0f * x) / (2.0f * y3 + x);
 }
-
-static inline int reflect(int x, int n) {
-    if (x < 0) return -x;
-    if (x >= n) return 2 * n - 2 - x;
-    return x;
+static inline float xyb1(float r, float g, float b, float *ox) {
+    float lx = 0.30f * r + 0.622f * g + 0.078f * b + 0.0037930734f;
+    float cx = root(lx), cy = root(lx + 0.07f * (g - r));
+    if (ox) *ox = (cx - cy) * 7.0f;
+    return (cx + cy) * 0.5f;
 }
-
-static void horizontal(const float *restrict src, float *restrict dst,
-                       int w)
-{
-    for (int x = 0; x < 4; x++) {
-        dst[x] = 0.2665599883f * src[x];
-        const float k[4] = {0.2134445459f, 0.1095860824f,
-                           0.0360749699f, 0.0076144189f};
-        for (int i = 1; i <= 4; i++)
-            dst[x] += k[i - 1] *
-                (src[reflect(x - i, w)] + src[reflect(x + i, w)]);
-    }
-    for (int x = 4; x < w - 4; x++)
-        dst[x] = 0.2665599883f * src[x] +
-            0.2134445459f * (src[x - 1] + src[x + 1]) +
-            0.1095860824f * (src[x - 2] + src[x + 2]) +
-            0.0360749699f * (src[x - 3] + src[x + 3]) +
-            0.0076144189f * (src[x - 4] + src[x + 4]);
-    for (int x = w - 4; x < w; x++) {
-        dst[x] = 0.2665599883f * src[x];
-        const float k[4] = {0.2134445459f, 0.1095860824f,
-                           0.0360749699f, 0.0076144189f};
-        for (int i = 1; i <= 4; i++)
-            dst[x] += k[i - 1] *
-                (src[reflect(x - i, w)] + src[reflect(x + i, w)]);
-    }
-}
-
-static void vertical(const float *src, float *restrict dst, int w,
-                     const int rows[9])
-{
-    const float *r0 = src + (size_t)rows[0] * w;
-    const float *r1 = src + (size_t)rows[1] * w;
-    const float *r2 = src + (size_t)rows[2] * w;
-    const float *r3 = src + (size_t)rows[3] * w;
-    const float *r4 = src + (size_t)rows[4] * w;
-    const float *r5 = src + (size_t)rows[5] * w;
-    const float *r6 = src + (size_t)rows[6] * w;
-    const float *r7 = src + (size_t)rows[7] * w;
-    const float *r8 = src + (size_t)rows[8] * w;
-    for (int x = 0; x < w; x++)
-        dst[x] = 0.2665599883f * r4[x] +
-            0.2134445459f * (r3[x] + r5[x]) +
-            0.1095860824f * (r2[x] + r6[x]) +
-            0.0360749699f * (r1[x] + r7[x]) +
-            0.0076144189f * (r0[x] + r8[x]);
-}
-
-static void measure(Scale *s, int y) {
-    const int w = s->w;
-    int rows[9];
-    for (int k = 0; k < 9; k++)
-        rows[k] = reflect(y + k - 4, s->h) % 9;
-    float *m1 = s->tmp, *m2 = m1 + w;
-    float *cross = m2 + w, *square = cross + w;
-    for (int c = 0; c < 3; c++) {
-        Plane *p = &s->plane[c];
-        if (!p->ssim && !p->edge) continue;
-        vertical(p->ring[0], m1, w, rows);
-        vertical(p->ring[1], m2, w, rows);
-        if (p->ssim) {
-            vertical(p->ring[2], cross, w, rows);
-            vertical(p->ring[3], square, w, rows);
-        }
-        const float *a = p->ring[4] + (size_t)(y % 9) * w;
-        const float *b = p->ring[5] + (size_t)(y % 9) * w;
-        const double *wt = weight + c * 36 + s->level * 6;
-        float dsum = 0, d4sum = 0, asum = 0, a4sum = 0;
-        float lsum = 0, l4sum = 0;
-#if defined(__clang__)
-#pragma clang loop vectorize(enable)
+static inline void st1(void *dst, int x, bool fp16, float v) {
+#if S2_FP16
+    if (fp16) { ((f16 *)dst)[x] = (f16)v; return; }
 #endif
-        for (int x = 0; x < w; x++) {
-            float d = 0, artifact = 0, lost = 0;
-            if (p->ssim) {
-                const float diff = m1[x] - m2[x];
-                const float covariance = 2.0f *
-                    (cross[x] - m1[x] * m2[x]) + 0.0009f;
-                const float variance = square[x] - diff * diff;
-                d = fmaxf((variance + diff * diff * covariance) /
-                          (covariance + variance), 0.0f);
-                const float d2 = d * d;
-                dsum += d;
-                d4sum += d2 * d2;
-            }
-            if (p->edge) {
-                const float n1 = fabsf(a[x] - m1[x]);
-                const float n2 = fabsf(b[x] - m2[x]);
-                const float delta = (n2 - n1) / (1.0f + n1);
-                artifact = fmaxf(delta, 0.0f);
-                lost = fmaxf(-delta, 0.0f);
-                const float a2 = artifact * artifact;
-                const float l2 = lost * lost;
-                asum += artifact;
-                a4sum += a2 * a2;
-                lsum += lost;
-                l4sum += l2 * l2;
-            }
-            if (s->error) s->error[(size_t)y * w + x] +=
-                (float)((wt[0] + wt[3]) * d +
-                        (wt[1] + wt[4]) * artifact +
-                        (wt[2] + wt[5]) * lost);
-        }
-        p->sum[0] += dsum;
-        p->sum[1] += asum;
-        p->sum[2] += lsum;
-        p->sum[3] += d4sum;
-        p->sum[4] += a4sum;
-        p->sum[5] += l4sum;
+    (void)fp16; ((float *)dst)[x] = v;
+}
+static inline float ld1(const void *src, int x, bool fp16) {
+#if S2_FP16
+    if (fp16) return (float)((const f16 *)src)[x];
+#endif
+    (void)fp16; return ((const float *)src)[x];
+}
+static inline void load_rgb1(const uint8_t *p, bool lin, float rgb[3]) {
+    if (lin) memcpy(rgb, p, 12);
+    else for (int c = 0; c < 3; c++) rgb[c] = SRGB_LUT[p[c]];
+}
+static inline void ssim_edge_1(float m1, float m2, float cr, float sq, float a,
+                               float b, bool ssim, bool edge, const double *wt,
+                               float *err, double sum[6]) {
+    float v[3] = {0};
+    if (ssim) {
+        float df = m1 - m2, cov = 2 * (cr - m1 * m2) + 9e-4f;
+        float var = fmaxf(sq - df * df, 0);
+        v[0] = fmaxf((var + df * df * cov) / fmaxf(cov + var, 9e-4f), 0);
+    }
+    if (edge) {
+        float n1 = fabsf(a - m1), dl = (fabsf(b - m2) - n1) / (1 + n1);
+        v[1] = fmaxf(dl, 0); v[2] = fmaxf(-dl, 0);
+    }
+    for (int k = 0; k < 3; k++) {
+        sum[k] += v[k]; sum[k + 3] += (double)v[k] * v[k] * v[k] * v[k];
+        if (err) *err += (float)((wt[k] + wt[k + 3]) * v[k]);
     }
 }
+#define PAD_ROWS(a, b, w) for (int i = 1; i <= 4; i++) { \
+    (a)[-i] = (a)[i]; (a)[(w) - 1 + i] = (a)[(w) - 1 - i]; \
+    (b)[-i] = (b)[i]; (b)[(w) - 1 + i] = (b)[(w) - 1 - i]; }
 
-#define XYB_ROW(X, B) \
-    for (int x = 0; x < w; x++) { \
-        const float cx = root(fmaxf(0.30f * r[x] + 0.622f * g[x] + \
-                                   0.078f * b[x] + 0.0037930734f, 0)); \
-        const float cy = root(fmaxf(0.23f * r[x] + 0.692f * g[x] + \
-                                   0.078f * b[x] + 0.0037930734f, 0)); \
-        const float yy = (cx + cy) * 0.5f; \
-        if (X) ox[x] = (cx - cy) * 7.0f + 0.42f; \
-        oy[x] = yy + 0.01f; \
-        if (B) ob[x] = root(fmaxf(0.24342269f * r[x] + \
-            0.20476745f * g[x] + 0.55180986f * b[x] + \
-            0.0037930734f, 0)) - yy + 0.55f; \
+#if FM_X86
+#if FM_AVX2
+#define FM_X(op) _mm256_##op
+#define FM_ILD(p) _mm256_loadu_si256((const __m256i *)(p))
+#define FM_LD2(a, b) _mm256_insertf128_ps( \
+    _mm256_castps128_ps256(_mm_loadu_ps(a)), _mm_loadu_ps(b), 1)
+static inline fm_vf ds_x86(fm_vf s0, fm_vf s1, fm_vf sc) {
+    return FM_MUL(FM_CAST_IF(_mm256_permute4x64_epi64(
+        FM_CAST_FI(_mm256_hadd_ps(s0, s1)), 0xd8)), sc);
+}
+#else
+#define FM_X(op) _mm_##op
+#define FM_ILD(p) _mm_loadu_si128((const __m128i *)(p))
+static inline fm_vf ds_x86(fm_vf s0, fm_vf s1, fm_vf sc) {
+    return FM_MUL(FM_ADD(_mm_shuffle_ps(s0, s1, 0x88),
+                         _mm_shuffle_ps(s0, s1, 0xdd)), sc);
+}
+#endif
+static inline fm_vf dot3_x86(fm_vf r, fm_vf g, fm_vf b, float cr, float cg,
+                             float cb) {
+    return FM_FMA(FM_FMA(FM_FMA(FM_SET(0.0037930734f), b, FM_SET(cb)),
+                         g, FM_SET(cg)), r, FM_SET(cr));
+}
+static inline fm_vf root_pos_x86(fm_vf x) {
+    fm_vi b = FM_CAST_FI(x), t = FM_IADD(FM_X(srli_epi32)(b, 2),
+        FM_X(srli_epi32)(b, 4));
+    t = FM_IADD(t, FM_X(srli_epi32)(t, 4));
+    t = FM_IADD(t, FM_X(srli_epi32)(t, 8));
+    fm_vf y = FM_CAST_IF(FM_IADD(FM_ISET(0x2a511000), t));
+    fm_vf y3 = FM_MUL(FM_MUL(y, y), y);
+    return FM_FMA(y, FM_MUL(y, FM_SUB(x, y3)),
+                  fm_rcp(FM_FMA(x, FM_SET(2.0f), y3)));
+}
+static inline fm_vf xyb_x86(fm_vf r, fm_vf g, fm_vf b, fm_vf *ox,
+                            bool signed_rgb) {
+    if (signed_rgb) {
+        fm_vf l = dot3_x86(r, g, b, 0.30f, 0.622f, 0.078f);
+        fm_vf m = FM_FMA(l, FM_SET(0.07f), FM_SUB(g, r));
+        fm_vf x = root_pos_x86(FM_MAX(l, FM_SET(1e-12f)));
+        fm_vf y = root_pos_x86(FM_MAX(m, FM_SET(1e-12f)));
+        if (ox) *ox = FM_MUL(FM_SUB(x, y), FM_SET(7.0f));
+        return FM_MUL(FM_ADD(x, y), FM_SET(0.5f));
     }
-
-static void push(Scale *s) {
-    const int w = s->w, y = s->y;
-    if (s->next) {
-        if (!(y & 1)) memcpy(s->pair, s->row, (size_t)w * 6 * 4);
-        if ((y & 1) || y == s->h - 1) {
-            const int nw = s->next->w;
-            for (int c = 0; c < 6; c++) {
-                const float *a = s->pair + (size_t)c * w;
-                const float *b = s->row + (size_t)c * w;
-                float *out = s->next->row + (size_t)c * nw;
-                for (int x = 0; x < w / 2; x++)
-                    out[x] = (a[2 * x] + a[2 * x + 1] +
-                              b[2 * x] + b[2 * x + 1]) * 0.25f;
-                if (w & 1) out[nw - 1] = (a[w - 1] + b[w - 1]) * 0.5f;
-            }
-            push(s->next);
+    fm_vf m = dot3_x86(r, g, b, 0.265f, 0.657f, 0.078f), c = root_pos_x86(m);
+    fm_vf u = FM_MUL(FM_MUL(FM_SET(0.035f), FM_SUB(r, g)), FM_RCP0(m));
+    fm_vf u2 = FM_MUL(u, u), one = FM_SET(1.0f);
+    if (ox) *ox = FM_MUL(FM_MUL(FM_MUL(c, FM_SET(14.0f / 3)), u),
+                         FM_FMA(one, FM_SET(5.0f / 27), u2));
+    return FM_MUL(c, FM_FMS(one, FM_SET(1.0f / 9), u2));
+}
+static inline void load_rgb_f32_x86(const uint8_t *p, fm_vf *r, fm_vf *g,
+                                    fm_vf *b) {
+    const float *f = (const float *)p;
+#if FM_AVX2
+    fm_vf a = FM_LD2(f, f + 12), c = FM_LD2(f + 4, f + 16),
+          d = FM_LD2(f + 8, f + 20);
+#else
+    fm_vf a = FM_LD(f), c = FM_LD(f + 4), d = FM_LD(f + 8);
+#endif
+    *r = FM_X(shuffle_ps)(a, FM_X(shuffle_ps)(c, d, 0x5a), 0x8c);
+    *g = FM_X(shuffle_ps)(FM_X(shuffle_ps)(a, c, 0x05),
+                          FM_X(shuffle_ps)(c, d, 0xaf), 0x88);
+    *b = FM_X(shuffle_ps)(FM_X(shuffle_ps)(a, c, 0x5a), d, 0xc8);
+}
+static inline void load_rgb_u8_x86(const uint8_t *p, fm_vf *r, fm_vf *g,
+                                   fm_vf *b, int hi) {
+#if FM_AVX2
+    __m128i s0 = _mm_setr_epi8(0,3,6,9,1,4,7,10,2,5,8,11,-1,-1,-1,-1);
+    __m128i s1 = _mm_add_epi8(s0, _mm_set1_epi8(4));
+    __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), s0);
+    __m128i c = _mm_shuffle_epi8(
+        _mm_loadu_si128((const __m128i *)(p + (hi ? 8 : 12))), hi ? s1 : s0);
+    __m128i rg = _mm_unpacklo_epi32(a, c), bb = _mm_unpackhi_epi32(a, c);
+#define G8(v) _mm256_i32gather_ps(SRGB_LUT, _mm256_cvtepu8_epi32(v), 4)
+    *r = G8(rg); *g = G8(_mm_srli_si128(rg, 8)); *b = G8(bb);
+#undef G8
+#else
+    (void)hi; const float *l = SRGB_LUT;
+    *r = _mm_setr_ps(l[p[0]], l[p[3]], l[p[6]], l[p[9]]);
+    *g = _mm_setr_ps(l[p[1]], l[p[4]], l[p[7]], l[p[10]]);
+    *b = _mm_setr_ps(l[p[2]], l[p[5]], l[p[8]], l[p[11]]);
+#endif
+}
+static inline void vblur_q1_x86(const void *const *r, int off, fm_vf a[4]) {
+    fm_vf k[5] = {FM_SET(K32[0]), FM_SET(K32[1]), FM_SET(K32[2]),
+                  FM_SET(K32[3]), FM_SET(K32[4])}, x;
+#define QL(i) x = FM_LD((const float *)r[i] + off)
+#define QI(j) a[j] = FM_MUL(x, k[4])
+#define QA(j, l) a[j] = FM_FMA(a[j], x, k[l])
+    VBLUR_Q(QL, QI, QA);
+#undef QL
+#undef QI
+#undef QA
+}
+FINL void mq_x86_step(const void *const *r, const void *const *a,
+                      const void *const *b, int x, int off, int mode,
+                      bool tail, fm_vf tm, fm_vf acc[6], float *err, int w,
+                      const double *wt) {
+    fm_vf map[4] = {0};
+    fm_vf z = FM_ZERO(), c0 = FM_SET(9e-4f), m1[4], m2[4], cr[4], sq[4];
+    vblur_q1_x86(r, off, m1); vblur_q1_x86(r, off + FM_VW, m2);
+#define AC(V, K, S) do { fm_vf _v = (V); if (tail) _v = FM_AND(_v, tm); \
+    fm_vf k = FM_SET((float)(wt[K] + wt[(K) + 3])); \
+    map[q] = FM_FMA(map[q], _v, k); \
+    fm_vf _v2 = FM_MUL(_v, _v); if (S) acc[K] = FM_ADD(acc[K], _v); \
+    acc[(K) + 3] = FM_FMA(acc[(K) + 3], _v2, _v2); } while (0)
+    if (mode) for (int q = 0; q < 4; q++) {
+        fm_vf n1 = FM_ABS(FM_SUB(FM_LD((const float *)a[q] + x), m1[q]));
+        fm_vf n2 = FM_ABS(FM_SUB(FM_LD((const float *)b[q] + x), m2[q]));
+        fm_vf e = FM_MUL(FM_SUB(n1, n2), fm_rcp(FM_ADD(FM_SET(1.0f), n1)));
+        AC(FM_MAX(e, z), 2, mode != 2);
+        if (mode != 2) AC(FM_MAX(FM_SUB(z, e), z), 1, 1);
+    }
+    if (mode != 1) {
+        vblur_q1_x86(r, off + 2 * FM_VW, cr);
+        vblur_q1_x86(r, off + 3 * FM_VW, sq);
+        for (int q = 0; q < 4; q++) {
+            fm_vf df = FM_SUB(m1[q], m2[q]), d2 = FM_MUL(df, df);
+            fm_vf cov = FM_FMA(c0, FM_SET(2.0f), FM_FMS(cr[q], m1[q], m2[q]));
+            fm_vf var = FM_MAX(FM_SUB(sq[q], d2), z);
+            AC(FM_MAX(FM_MUL(FM_FMA(var, d2, cov),
+                fm_rcp(FM_MAX(FM_ADD(cov, var), c0))), z), 0, mode != 2);
         }
     }
-    for (int img = 0; img < 2; img++) {
-        const float *r = s->row + (size_t)img * 3 * w;
-        const float *g = r + w, *b = g + w;
-        float *restrict ox = s->plane[0].ring[4 + img];
-        float *restrict oy = s->plane[1].ring[4 + img];
-        float *restrict ob = s->plane[2].ring[4 + img];
-        const size_t off = (size_t)(y % 9) * w;
-        if (ox) ox += off;
-        if (oy) oy += off;
-        if (ob) ob += off;
-        if (ob) { XYB_ROW(1, 1) }
-        else if (ox) { XYB_ROW(1, 0) }
-        else { XYB_ROW(0, 0) }
+#undef AC
+    if (err) for (int i = 0; i < 4; i++) {
+        float *o = err + (size_t)i * w + x;
+        int n = tail ? w - x : FM_VW;
+        for (int j = 0; j < n; j++) o[j] += map[i][j];
     }
+}
+FINL void mq_x86_core(const void *const *r, const void *const *a,
+                      const void *const *b, int w, double sum[6], int mode,
+                      float *err, const double *wt) {
+    static const uint32_t TM[16] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    fm_vf z = FM_ZERO(), acc[6] = {z, z, z, z, z, z};
+    int x = 0, off = 0, step = (mode != 1 ? 4 : 2) * FM_VW;
+    for (int wm = w & ~(FM_VW - 1); x < wm; x += FM_VW, off += step)
+        mq_x86_step(r, a, b, x, off, mode, false, z, acc, err, w, wt);
+    if (x < w) mq_x86_step(r, a, b, x, off, mode, true,
+                           FM_CAST_IF(FM_ILD(TM + 8 - (w - x))), acc,
+                           err, w, wt);
+    for (int i = 0; i < 6; i++) sum[i] += fm_hsum(acc[i]);
+}
+#define DEF_MQ_X86(M) FNOI void mq_x86_m##M(const void *const *r, \
+    const void *const *a, const void *const *b, int w, double sum[6], \
+    float *err, const double *wt) \
+    { mq_x86_core(r, a, b, w, sum, M, err, wt); }
+DEF_MQ_X86(0) DEF_MQ_X86(1) DEF_MQ_X86(2) DEF_MQ_X86(3)
+#undef DEF_MQ_X86
+#endif
+
+#if FM_NEON
+#define HORIZ_0(V, LD, SUB, MUL, ML, k) \
+    V ac = LD(a + x), bc = LD(b + x), dc = SUB(ac, bc), h0 = ML(ac, k, 0), \
+      h1 = ML(bc, k, 0), h2 = ML(MUL(ac, bc), k, 0), h3 = ML(MUL(dc, dc), k, 0)
+#define HORIZ_T(V, LD, ADD, SUB, MUL, FMA, ACC, t, sm) do { \
+    V am = LD(a + x - t), ap = LD(a + x + t); \
+    V bm = LD(b + x - t), bp = LD(b + x + t); \
+    h0 = ACC(h0, ADD(am, ap), t); h1 = ACC(h1, ADD(bm, bp), t); \
+    if (sm) { V dm = SUB(am, bm), dp = SUB(ap, bp); \
+        h2 = ACC(h2, FMA(MUL(am, bm), ap, bp), t); \
+        h3 = ACC(h3, FMA(MUL(dm, dm), dp, dp), t); } } while (0)
+static inline vf4 dot3_f32(vf4 r, vf4 g, vf4 b, float cr, float cg, float cb) {
+    return vfmaq_f32(vfmaq_f32(vfmaq_f32(F4(0.0037930734f), F4(cb), b),
+                               F4(cg), g), F4(cr), r);
+}
+static inline void st4(void *d, int x, bool fp16, vf4 v) {
+#if S2_FP16
+    if (fp16) { vst1_f16((f16 *)d + x, vcvt_f16_f32(v)); return; }
+#endif
+    (void)fp16; vst1q_f32((float *)d + x, v);
+}
+static inline vf4 root4_pos(vf4 x) {
+    vf4 y = vreinterpretq_f32_s32(vaddq_s32(vdupq_n_s32(0x2a511000),
+        vqdmulhq_s32(vreinterpretq_s32_f32(x), vdupq_n_s32(0x2aaaaaab))));
+    vf4 y3 = vmulq_f32(vmulq_f32(y, y), y), two = F4(2.0f);
+    vf4 den = vfmaq_f32(x, two, y3), r0 = vrecpeq_f32(den);
+    return vmulq_f32(y, vmulq_f32(vfmaq_f32(y3, two, x),
+                                  vmulq_f32(r0, vrecpsq_f32(den, r0))));
+}
+static inline void vblur4_p2(const void *const *r, int o, vf4 k03, vf4 k4,
+                             vf4 a[2], vf4 b[2]) {
+    vf4 x, y;
+#define L4(i) x = vld1q_f32((const float *)r[i] + o), \
+              y = vld1q_f32((const float *)r[i] + o + 4)
+#define F4A(v, l) a[v] = vfmaq_laneq_f32(a[v], x, k03, l), \
+                  b[v] = vfmaq_laneq_f32(b[v], y, k03, l)
+#define F4K(v) a[v] = vfmaq_f32(a[v], x, k4), b[v] = vfmaq_f32(b[v], y, k4)
+    L4(0); a[0] = vmulq_f32(x, k4); b[0] = vmulq_f32(y, k4);
+    L4(1); F4A(0, 3); a[1] = vmulq_f32(x, k4); b[1] = vmulq_f32(y, k4);
+    L4(2); F4A(0, 2); F4A(1, 3); L4(3); F4A(0, 1); F4A(1, 2);
+    L4(4); F4A(0, 0); F4A(1, 1); L4(5); F4A(0, 1); F4A(1, 0);
+    L4(6); F4A(0, 2); F4A(1, 1); L4(7); F4A(0, 3); F4A(1, 2);
+    L4(8); F4K(0); F4A(1, 3); L4(9); F4K(1);
+#undef L4
+#undef F4A
+#undef F4K
+}
+FINL void mp_f32_core(const void *const *r, const void *const *a,
+                      const void *const *b, int w, double sum[6], int mode,
+                      float *err, const double *wt) {
+    bool ssim = mode != 1, edge = mode != 0;
+    vf4 k03 = vld1q_f32(K32), k4 = F4(K32[4]), z = F4(0), c0 = F4(9e-4f);
+    vf4 acc[6] = {z, z, z, z, z, z}; int n = w & 3, step = ssim ? 16 : 8;
+    uint32x4_t tm = {n > 0 ? ~0u : 0, n > 1 ? ~0u : 0, n > 2 ? ~0u : 0, 0};
+    for (int x = 0, off = 0, wp = (w + 3) & ~3; x < wp; x += 4, off += step) {
+        bool tail = x + 4 > w; vf4 m1[2], m2[2], cr[2], sq[2];
+        vblur4_p2(r, off, k03, k4, m1, m2);
+#define A4(v, k) do { vf4 _v = (v); if (__builtin_expect(tail, 0)) \
+    _v = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(_v), tm)); \
+    if (err) { \
+        float *out = err + (size_t)q * w + x; \
+        float weight = (float)(wt[k] + wt[(k) + 3]); \
+        for (int i = 0; i < imin(4, w - x); i++) out[i] += _v[i] * weight; \
+    } \
+    vf4 _v2 = vmulq_f32(_v, _v); acc[k] = vaddq_f32(acc[k], _v); \
+    acc[(k) + 3] = vfmaq_f32(acc[(k) + 3], _v2, _v2); } while (0)
+        if (edge) for (int q = 0; q < 2; q++) {
+            vf4 n1 = vabdq_f32(vld1q_f32((const float *)a[q] + x), m1[q]);
+            vf4 n2 = vabdq_f32(vld1q_f32((const float *)b[q] + x), m2[q]);
+            vf4 e = vdivq_f32(vsubq_f32(n2, n1), vaddq_f32(F4(1), n1));
+            A4(vmaxq_f32(e, z), 1); A4(vmaxq_f32(vnegq_f32(e), z), 2);
+        }
+        if (ssim) {
+            vblur4_p2(r, off + 8, k03, k4, cr, sq);
+            for (int q = 0; q < 2; q++) {
+                vf4 df = vsubq_f32(m1[q], m2[q]), d2 = vmulq_f32(df, df);
+                vf4 cov = vfmaq_f32(c0, F4(2), vfmsq_f32(cr[q], m1[q], m2[q]));
+                vf4 var = vmaxq_f32(vsubq_f32(sq[q], d2), z);
+                A4(vmaxq_f32(vdivq_f32(vfmaq_f32(var, d2, cov),
+                   vmaxq_f32(vaddq_f32(cov, var), c0)), z), 0);
+            }
+        }
+#undef A4
+    }
+    for (int i = 0; i < 6; i++) sum[i] += vaddvq_f32(acc[i]);
+}
+#define DEF_MP_F32(M) FNOI void mp_f32_m##M(const void *const *r, \
+    const void *const *a, const void *const *b, int w, double sum[6]) \
+    { mp_f32_core(r, a, b, w, sum, M, NULL, NULL); }
+DEF_MP_F32(0) DEF_MP_F32(1) DEF_MP_F32(3)
+#undef DEF_MP_F32
+#endif
+
+#if S2_FP16
+static const f16 K16[8] = {
+    (f16)0.2666015625f, (f16)0.2135009765625f, (f16)0.10943603515625f,
+    (f16)0.036163330078125f, (f16)0.007598876953125f, (f16)0.0018f, 4, 1};
+static const f16 KS16[8] = {(f16)0.07769775f, (f16)0.07708740f,
+    (f16)-0.13989258f, (f16)0.51025391f, (f16)0.56103516f, 0, 0, 0};
+static const f16 KX0[8] = {(f16)(0.0037930734f / 3), (f16)(0.265f / 3),
+    (f16)(0.657f / 3), (f16)(0.078f / 3), 0, (f16)(2.0f / 3), 0, 0};
+static const f16 KX1[8] = {(f16)(0.0037930734f / 3), (f16)(0.265f / 12),
+    (f16)(0.657f / 12), (f16)(0.078f / 12), (f16)(0.035f * 14 / 36),
+    (f16)(2.0f / 3), 0, 0};
+static inline vh8 m3_f16(vh8 r, vh8 g, vh8 b, vh8 kx) {
+    return vfmaq_laneq_f16(vfmaq_laneq_f16(vfmaq_laneq_f16(
+        vdupq_laneq_f16(kx, 0), b, kx, 3), g, kx, 2), r, kx, 1);
+}
+static inline vh8 root8_f16(vh8 m3, vh8 kx, vh8 ysh) {
+    vh8 y = vreinterpretq_f16_s16(vaddq_s16(vdupq_n_s16(0x29fe),
+        vqdmulhq_s16(vreinterpretq_s16_f16(m3), vdupq_n_s16(0x2aab))));
+    return vfmaq_f16(vsubq_f16(vmulq_laneq_f16(y, kx, 5), ysh),
+                     m3, vrecpeq_f16(vmulq_f16(y, y)));
+}
+FNOI void horiz_f16(Plane *p, int w, int slot) {
+    f16 *a = raw_row(p, 0, slot), *b = raw_row(p, 1, slot), *restrict dst =
+        ring_row(p, slot);
+    PAD_ROWS(a, b, w); memset(a + w + 4, 0, 32); memset(b + w + 4, 0, 32);
+    vh8 k04 = vld1q_f16(K16), a4p = vld1q_f16(a - 4), b4p = vld1q_f16(b - 4);
+    vh8 ab4p = vmulq_f16(a4p, b4p), d4p = vsubq_f16(a4p, b4p),
+        sq4p = vmulq_f16(d4p, d4p);
+    for (int x = 0; x < p->wp; x += 8, dst += 32) {
+        vh8 a4n = vld1q_f16(a + x + 4), b4n = vld1q_f16(b + x + 4),
+            ab4n = vmulq_f16(a4n, b4n), d4n = vsubq_f16(a4n, b4n),
+            sq4n = vmulq_f16(d4n, d4n);
+        HORIZ_0(vh8, vld1q_f16, vsubq_f16, vmulq_f16, vmulq_laneq_f16, k04);
+#define A16(h, s, t) vfmaq_laneq_f16(h, s, k04, t)
+#define H16(t) HORIZ_T(vh8, vld1q_f16, vaddq_f16, vsubq_f16, \
+                       vmulq_f16, vfmaq_f16, A16, t, 1)
+        H16(1); H16(2); H16(3);
+#undef H16
+#undef A16
+        vst1q_f16(dst, vfmaq_laneq_f16(h0, vaddq_f16(a4p, a4n), k04, 4));
+        vst1q_f16(dst + 8, vfmaq_laneq_f16(h1, vaddq_f16(b4p, b4n), k04, 4));
+        vst1q_f16(dst + 16, vfmaq_laneq_f16(h2, vaddq_f16(ab4p, ab4n), k04, 4));
+        vst1q_f16(dst + 24, vfmaq_laneq_f16(h3, vaddq_f16(sq4p, sq4n), k04, 4));
+        a4p = a4n; b4p = b4n; ab4p = ab4n; sq4p = sq4n;
+    }
+}
+static inline void vblur8_q2(const void *const *r, int off, vh8 k04,
+                             vh8 a[4], vh8 b[4]) {
+    vh8 x, y;
+#define Q2L(i) x = vld1q_f16((const f16 *)r[i] + off), \
+               y = vld1q_f16((const f16 *)r[i] + off + 8)
+#define Q2I(j) a[j] = vmulq_laneq_f16(x, k04, 4), \
+               b[j] = vmulq_laneq_f16(y, k04, 4)
+#define Q2A(j, l) a[j] = vfmaq_laneq_f16(a[j], x, k04, l), \
+                  b[j] = vfmaq_laneq_f16(b[j], y, k04, l)
+    VBLUR_Q(Q2L, Q2I, Q2A);
+#undef Q2L
+#undef Q2I
+#undef Q2A
+}
+static inline vh8 ssim8_m12(vh8 m1, vh8 m2, vh8 cr, vh8 sq, vh8 k04) {
+    vh8 hz = H8(0), c2 = vdupq_laneq_f16(k04, 5), df = vsubq_f16(m1, m2);
+    vh8 d2 = vmulq_f16(df, df), v = vmaxq_f16(vsubq_f16(sq, d2), hz);
+    vh8 v2 = vaddq_f16(v, v), cov2 = vmaxq_f16(vfmaq_laneq_f16(
+        c2, vfmsq_f16(cr, m1, m2), k04, 6), vsubq_f16(c2, v));
+    return vdivq_f16(vmaxq_f16(vfmaq_f16(v2, d2, cov2), hz),
+                     vaddq_f16(cov2, v2));
+}
+static inline vh8 edge8(const f16 *a, const f16 *b, vh8 m1, vh8 m2, vh8 k04,
+                        bool art) {
+    vh8 n1 = vabdq_f16(vld1q_f16(a), m1), n2 = vabdq_f16(vld1q_f16(b), m2);
+    return vdivq_f16(vmaxq_f16(art ? vsubq_f16(n2, n1) : vsubq_f16(n1, n2),
+                               H8(0)), vaddq_f16(vdupq_laneq_f16(k04, 7), n1));
+}
+static inline void acc_p4(vh8 hv, vf4 *v4) {
+    vh8 h2 = vmulq_f16(hv, hv);
+#if defined(__ARM_FEATURE_FP16_FML)
+    *v4 = vfmlalq_high_f16(vfmlalq_low_f16(*v4, h2, h2), h2, h2);
+#else
+    vf4 lo = vcvt_f32_f16(vget_low_f16(h2)), hi = vcvt_high_f32_f16(h2);
+    *v4 = vfmaq_f32(vfmaq_f32(*v4, lo, lo), hi, hi);
+#endif
+}
+static inline void acc_f16_tail(vh8 m0, vh8 m1, vh8 m2, vh8 m3, const f16 *a,
+                                const f16 *b, bool edge, const double *wt,
+                                float *err, int rem, double sum[6]) {
+    f16 mv[4][8];
+    vst1q_f16(mv[0], m0); vst1q_f16(mv[1], m1);
+    vst1q_f16(mv[2], m2); vst1q_f16(mv[3], m3);
+    for (int i = 0; i < rem; i++) ssim_edge_1((float)mv[0][i], (float)mv[1][i],
+        (float)mv[2][i], (float)mv[3][i], edge ? (float)a[i] : 0,
+        edge ? (float)b[i] : 0, true, edge, wt, err ? err + i : NULL, sum);
+}
+FNOI void mq_f16_tail(const void *const *r, const void *const *a,
+                      const void *const *b, int x, int w, bool edge,
+                      double sum[6]) {
+    vh8 k04 = vld1q_f16(K16), m1[4], m2[4], cr[4], sq[4];
+    vblur8_q2(r, x * 4, k04, m1, m2); vblur8_q2(r, x * 4 + 16, k04, cr, sq);
+    for (int i = 0; i < 4; i++) acc_f16_tail(m1[i], m2[i], cr[i], sq[i],
+        (const f16 *)a[i] + x, (const f16 *)b[i] + x, edge, NULL, NULL,
+        w - x, sum);
+}
+FINL void mq_f16_core(const void *const *r, const void *const *a,
+                      const void *const *b, int wm, double sum[6], int mode) {
+    vh8 k04 = vld1q_f16(K16);
+    vf4 vd4[2] = {F4(0), F4(0)}, ve4[2] = {F4(0), F4(0)};
+    for (int x = 0, off = 0; x < wm; x += 8, off += 32) {
+        vh8 m1[4], m2[4], cr[4], sq[4];
+        vblur8_q2(r, off, k04, m1, m2);
+        if (mode >= 2) for (int i = 0; i < 4; i++)
+            acc_p4(edge8((const f16 *)a[i] + x, (const f16 *)b[i] + x,
+                         m1[i], m2[i], k04, mode == 3), &ve4[i & 1]);
+        vblur8_q2(r, off + 16, k04, cr, sq);
+        for (int i = 0; i < 4; i++)
+            acc_p4(ssim8_m12(m1[i], m2[i], cr[i], sq[i], k04), &vd4[i & 1]);
+    }
+    sum[3] += (double)vaddvq_f32(vd4[0]) + vaddvq_f32(vd4[1]);
+    if (mode >= 2)
+        sum[7 - mode] += (double)vaddvq_f32(ve4[0]) + vaddvq_f32(ve4[1]);
+}
+#define DEF_MQ_F16(M) FNOI void mq_f16_m##M(const void *const *r, \
+    const void *const *a, const void *const *b, int wm, double sum[6]) \
+    { mq_f16_core(r, a, b, wm, sum, M); }
+DEF_MQ_F16(0) DEF_MQ_F16(2) DEF_MQ_F16(3)
+#undef DEF_MQ_F16
+static void xyb_row_s1_f16(const f16 *r, const f16 *g, const f16 *b, f16 *ox,
+                           f16 *oy, int w, float y_shift) {
+    int x = 0; vh8 kx = vld1q_f16(KX1), ysh = H8(y_shift);
+    for (; x + 8 <= w; x += 8) {
+        vh8 vr = vld1q_f16(r + x), vg = vld1q_f16(g + x);
+        vh8 m = m3_f16(vr, vg, vld1q_f16(b + x), kx);
+        vh8 c = root8_f16(m, kx, H8(0));
+        vst1q_f16(oy + x, vsubq_f16(c, ysh));
+        vst1q_f16(ox + x, vmulq_f16(c, vmulq_f16(
+            vmulq_laneq_f16(vsubq_f16(vr, vg), kx, 4), vrecpeq_f16(m))));
+    }
+    for (; x < w; x++) {
+        float vx = 0;
+        oy[x] = (f16)(xyb1(0.25f * (float)r[x], 0.25f * (float)g[x],
+                           0.25f * (float)b[x], &vx) - y_shift);
+        ox[x] = (f16)vx;
+    }
+}
+static inline void row16_f16(const uint8_t *row, f16 *oy, vh8 ysh, vh8 out[3],
+                             bool lin) {
+    vh8 ks = vld1q_f16(KS16), kx = vld1q_f16(KX0), h[2][3];
+    uint8x16x3_t u; if (!lin) u = vld3q_u8(row);
+    for (int i = 0; i < 2; i++) {
+        if (!lin) for (int c = 0; c < 3; c++) {
+            vh8 t = vcvtq_n_f16_u16(vmovl_u8(
+                i ? vget_high_u8(u.val[c]) : vget_low_u8(u.val[c])), 8);
+            vh8 p = vfmaq_f16(vfmaq_laneq_f16(vdupq_laneq_f16(ks, 1), t, ks, 3),
+                vfmaq_laneq_f16(vdupq_laneq_f16(ks, 2), t, ks, 4),
+                vsqrtq_f16(t));
+            h[i][c] = vmulq_f16(t, vmaxq_f16(vdupq_laneq_f16(ks, 0), p));
+        } else {
+            const uint8_t *f = row + i * 96;
+            float32x4x3_t p0 = fmetrics_load4(f), p1 = fmetrics_load4(f + 48);
+            for (int c = 0; c < 3; c++)
+                h[i][c] = vcvt_high_f16_f32(vcvt_f16_f32(p0.val[c]), p1.val[c]);
+        }
+        vst1q_f16(oy + i * 8,
+                  root8_f16(m3_f16(h[i][0], h[i][1], h[i][2], kx), kx, ysh));
+    }
+    for (int c = 0; c < 3; c++) out[c] = vpaddq_f16(h[0][c], h[1][c]);
+}
+#endif
+
+#if FM_X86
+FINL void horiz_x86_core(const float *a, const float *b, float *restrict dst,
+                         int wp, bool ssim) {
+    fm_vf k0 = FM_SET(K32[0]), k1 = FM_SET(K32[1]), k2 = FM_SET(K32[2]);
+    fm_vf k3 = FM_SET(K32[3]), k4 = FM_SET(K32[4]);
+    fm_vf ap4 = FM_LD(a - 4), bp4 = FM_LD(b - 4), dp4 = FM_SUB(ap4, bp4);
+    fm_vf ab4 = FM_MUL(ap4, bp4), sq4 = FM_MUL(dp4, dp4);
+#if !FM_AVX2
+    fm_vf ac = FM_LD(a), bc = FM_LD(b), dc = FM_SUB(ac, bc);
+    fm_vf abc = FM_MUL(ac, bc), sqc = FM_MUL(dc, dc);
+#endif
+    for (int x = 0; x < wp; x += FM_VW, dst += (ssim ? 4 : 2) * FM_VW) {
+        fm_vf an = FM_LD(a + x + 4), bn = FM_LD(b + x + 4), dn = FM_SUB(an, bn);
+        fm_vf abn = FM_MUL(an, bn), sqn = FM_MUL(dn, dn);
+#if FM_AVX2
+        fm_vf ac = FM_LD(a + x), bc = FM_LD(b + x), dc = FM_SUB(ac, bc);
+        fm_vf abc = FM_MUL(ac, bc), sqc = FM_MUL(dc, dc);
+#endif
+        fm_vf h0 = FM_FMA(FM_MUL(ac, k0), FM_ADD(ap4, an), k4);
+        fm_vf h1 = FM_FMA(FM_MUL(bc, k0), FM_ADD(bp4, bn), k4);
+        fm_vf h2 = FM_FMA(FM_MUL(abc, k0), FM_ADD(ab4, abn), k4);
+        fm_vf h3 = FM_FMA(FM_MUL(sqc, k0), FM_ADD(sq4, sqn), k4);
+#define HT(t, kt) do { fm_vf am = FM_LD(a + x - t), ap = FM_LD(a + x + t), \
+    bm = FM_LD(b + x - t), bp = FM_LD(b + x + t); \
+    h0 = FM_FMA(h0, FM_ADD(am, ap), kt); h1 = FM_FMA(h1, FM_ADD(bm, bp), kt); \
+    if (ssim) { fm_vf dm = FM_SUB(am, bm), dp = FM_SUB(ap, bp); \
+        h2 = FM_FMA(h2, FM_FMA(FM_MUL(am, bm), ap, bp), kt); \
+        h3 = FM_FMA(h3, FM_FMA(FM_MUL(dm, dm), dp, dp), kt); } } while (0)
+        HT(1, k1); HT(2, k2); HT(3, k3);
+#undef HT
+        FM_ST(dst, h0); FM_ST(dst + FM_VW, h1);
+        if (ssim) { FM_ST(dst + 2 * FM_VW, h2); FM_ST(dst + 3 * FM_VW, h3); }
+#if FM_AVX2
+        ap4 = an; bp4 = bn; ab4 = abn; sq4 = sqn;
+#else
+        ap4 = ac; ac = an; bp4 = bc; bc = bn;
+        ab4 = abc; abc = abn; sq4 = sqc; sqc = sqn;
+#endif
+    }
+}
+#endif
+static void horiz_row(Plane *p, int w, int slot) {
+#if S2_FP16
+    if (p->fp16) { horiz_f16(p, w, slot); return; }
+#endif
+    int wp = p->wp; bool ssim = p->ssim;
+    float *a = raw_row(p, 0, slot), *b = raw_row(p, 1, slot);
+    PAD_ROWS(a, b, w); for (int i = w + 4; i < wp + FM_VW; i++) a[i] = b[i] = 0;
+    float *restrict dst = ring_row(p, slot);
+#if FM_NEON
+    vf4 k03 = vld1q_f32(K32), k4 = F4(K32[4]);
+    for (int x = 0; x < wp; x += 4, dst += (ssim ? 16 : 8)) {
+        HORIZ_0(vf4, vld1q_f32, vsubq_f32, vmulq_f32, vmulq_laneq_f32, k03);
+#define A32(h, s, t) vfmaq_laneq_f32(h, s, k03, t)
+#define A32K(h, s, t) vfmaq_f32(h, s, k4)
+#define H32(A, t) HORIZ_T(vf4, vld1q_f32, vaddq_f32, vsubq_f32, \
+                          vmulq_f32, vfmaq_f32, A, t, ssim)
+        H32(A32, 1); H32(A32, 2); H32(A32, 3); H32(A32K, 4);
+#undef H32
+#undef A32
+#undef A32K
+        vst1q_f32(dst, h0); vst1q_f32(dst + 4, h1);
+        if (ssim) { vst1q_f32(dst + 8, h2); vst1q_f32(dst + 12, h3); }
+    }
+#elif FM_X86
+    if (ssim) horiz_x86_core(a, b, dst, wp, true);
+    else horiz_x86_core(a, b, dst, wp, false);
+#else
+    int stride = ssim ? 4 : 2;
+    for (int x = 0; x < wp; x += 4, dst += stride * 4)
+        for (int i = 0; i < 4; i++) {
+            float h[4] = {0};
+            for (int t = -4; t <= 4; t++) {
+                float k = K32[t < 0 ? -t : t];
+                float av = a[x + i + t], bv = b[x + i + t], d = av - bv;
+                h[0] += k * av; h[1] += k * bv;
+                if (ssim) { h[2] += k * av * bv; h[3] += k * d * d; }
+            }
+            for (int q = 0; q < stride; q++) dst[q * 4 + i] = h[q];
+        }
+#endif
+}
+static void measure_one(Scale *s, int y, int first, int end) {
+    int w = s->w; float *err = s->error ? s->error + (size_t)y * w : NULL;
+    for (int c = first; c < end; c++) {
+        Plane *p = &s->plane[c];
+        if (!p->ssim && !p->edge) continue;
+        const double *wt = weight + c * 36 + s->level * 6;
+        const void *r[12], *a = raw_row(p, 0, y % 12);
+        const void *b = raw_row(p, 1, y % 12);
+        for (int k = 0; k < 12; k++)
+            r[k] = ring_row(p, reflect(y + (k < 9 ? k : 8) - 4, s->h) % 12);
+#if S2_FP16
+        if (p->fp16) {
+            vh8 k04 = vld1q_f16(K16); const f16 *ah = a, *bh = b;
+            vf4 acc[3] = {F4(0), F4(0), F4(0)};
+            for (int x = 0, off = 0; x < p->wp; x += 8, off += 32) {
+                vh8 m1[4], m2[4], cr[4], sq[4];
+                vblur8_q2(r, off, k04, m1, m2);
+                vblur8_q2(r, off + 16, k04, cr, sq);
+                if (x + 8 <= w) {
+                    vh8 h[3] = {ssim8_m12(m1[0], m2[0], cr[0], sq[0], k04),
+                        p->edge ? edge8(ah + x, bh + x, m1[0], m2[0], k04, 1)
+                            : H8(0), p->edge ? edge8(ah + x, bh + x, m1[0],
+                            m2[0], k04, 0) : H8(0)};
+                    acc_p4(h[0], &acc[0]);
+                    if (p->mode >= 2) acc_p4(h[4 - p->mode], &acc[4 - p->mode]);
+                    if (err) for (int k = 0; k < 3; k++) {
+                        f16 bv[8]; vst1q_f16(bv, h[k]);
+                        for (int i = 0; i < 8; i++) err[x + i] +=
+                            (float)((wt[k] + wt[k + 3]) * (float)bv[i]);
+                    }
+                } else acc_f16_tail(m1[0], m2[0], cr[0], sq[0], ah + x, bh + x,
+                    p->edge, wt, err ? err + x : NULL, w - x, p->sum);
+            }
+            for (int i = 0; i < 3; i++) p->sum[i + 3] += vaddvq_f32(acc[i]);
+            continue;
+        }
+#endif
+        const float *af = a, *bf = b; int stride = p->ssim ? 4 : 2;
+        for (int x = 0; x < w; x++) {
+            float m[4] = {0};
+            int off = (x & ~(FM_VW - 1)) * stride + (x & (FM_VW - 1));
+            for (int q = 0; q < stride; q++) for (int t = -4; t <= 4; t++)
+                m[q] += K32[t < 0 ? -t : t] *
+                    ((const float *)r[4 + t])[off + q * FM_VW];
+            ssim_edge_1(m[0], m[1], m[2], m[3], p->edge ? af[x] : 0, p->edge ?
+                bf[x] : 0, p->ssim, p->edge, wt, err ? err + x : NULL, p->sum);
+        }
+    }
+}
+static void measure_quad(Scale *s, int y) {
+#if FM_NEON || FM_X86
+    int rows[12];
+    for (int k = 0; k < 12; k++) rows[k] = reflect(y + k - 4, s->h) % 12;
     for (int c = 0; c < 3; c++) {
         Plane *p = &s->plane[c];
         if (!p->ssim && !p->edge) continue;
-        const size_t off = (size_t)(y % 9) * w;
-        float *a = p->ring[4] + off, *b = p->ring[5] + off;
-        horizontal(a, p->ring[0] + off, w);
-        horizontal(b, p->ring[1] + off, w);
-        if (p->ssim) {
-            for (int x = 0; x < w; x++) s->tmp[x] = a[x] * b[x];
-            horizontal(s->tmp, p->ring[2] + off, w);
-            for (int x = 0; x < w; x++) {
-                const float v = a[x] - b[x];
-                s->tmp[x] = v * v;
+        const void *rp[12], *ap[4], *bp[4];
+        for (int k = 0; k < 12; k++) rp[k] = ring_row(p, rows[k]);
+        for (int i = 0; i < 4; i++)
+            ap[i] = raw_row(p, 0, (y + i) % 12),
+            bp[i] = raw_row(p, 1, (y + i) % 12);
+#if S2_FP16
+        if (p->fp16) {
+            if (s->error) {
+                for (int i = 0; i < 4; i++) measure_one(s, y + i, c, c + 1);
+                continue;
             }
-            horizontal(s->tmp, p->ring[3] + off, w);
+            int wm = s->w & ~7;
+            if (wm) (p->mode == 2 ? mq_f16_m2 : p->mode == 3 ?
+                     mq_f16_m3 : mq_f16_m0)(rp, ap, bp, wm, p->sum);
+            if (s->w & 7)
+                mq_f16_tail(rp, ap, bp, wm, s->w, p->edge, p->sum);
+            continue;
+        }
+#endif
+#if FM_X86
+        int m = s->level && p->mode == 2 ? 3 : p->mode;
+        (m == 2 ? mq_x86_m2 : m == 0 ? mq_x86_m0 :
+         m == 1 ? mq_x86_m1 : mq_x86_m3)(rp, ap, bp, s->w, p->sum,
+            s->error ? s->error + (size_t)y * s->w : NULL,
+            weight + c * 36 + s->level * 6);
+#else
+        for (int q = 0; q < 4; q += 2) {
+            if (s->error) mp_f32_core(rp + q, ap + q, bp + q,
+                s->w, p->sum, p->mode, s->error + (size_t)(y + q) * s->w,
+                weight + c * 36 + s->level * 6);
+            else (p->mode == 0 ? mp_f32_m0 : p->mode == 1 ? mp_f32_m1 :
+                  mp_f32_m3)(rp + q, ap + q, bp + q, s->w, p->sum);
+        }
+#endif
+    }
+#else
+    for (int i = 0; i < 4; i++) measure_one(s, y + i, 0, 3);
+#endif
+}
+static inline void maybe_quad(Scale *s, int y)
+{ if (y >= 7 && s->my + 3 <= y - 4) { measure_quad(s, s->my); s->my += 4; } }
+static inline void flush_scale(Scale *s) {
+    while (s->my + 3 < s->h) { measure_quad(s, s->my); s->my += 4; }
+    while (s->my < s->h) measure_one(s, s->my++, 0, 3);
+}
+static void xyb_row_f32(const float *r, const float *g, const float *b,
+                        Scale *s, int img, int slot) {
+    int w = s->w, x = 0; Plane *pl = s->plane;
+    void *oxv = pl[0].raw[img] ? raw_row(&pl[0], img, slot) : NULL;
+    void *oyv = raw_row(&pl[1], img, slot);
+    void *obv = pl[2].raw[img] ? raw_row(&pl[2], img, slot) : NULL;
+#if FM_X86
+    fm_vf ysh = FM_SET(s->y_shift);
+    for (; x + FM_VW <= w; x += FM_VW) {
+        fm_vf vr = FM_LD(r + x), vg = FM_LD(g + x), vb = FM_LD(b + x);
+        fm_vf vx, yy = xyb_x86(vr, vg, vb, &vx, s->signed_rgb);
+        FM_ST((float *)oyv + x, FM_SUB(yy, ysh));
+        if (oxv) FM_ST((float *)oxv + x, vx);
+        if (obv) FM_ST((float *)obv + x, FM_SUB(root_pos_x86(FM_MAX(
+            dot3_x86(vr, vg, vb, 0.24342269f, 0.20476745f, 0.55180986f),
+            FM_SET(1e-12f))), yy));
+    }
+#elif FM_NEON
+    vf4 ysh = F4(s->y_shift);
+    for (; x + 4 <= w; x += 4) {
+        vf4 vr = vld1q_f32(r + x), vg = vld1q_f32(g + x), vb = vld1q_f32(b + x);
+        vf4 l = dot3_f32(vr, vg, vb, 0.30f, 0.622f, 0.078f);
+        vf4 m = vfmaq_f32(l, F4(0.07f), vsubq_f32(vg, vr));
+        vf4 cx = root4_pos(vmaxq_f32(l, F4(1e-12f)));
+        vf4 cy = root4_pos(vmaxq_f32(m, F4(1e-12f)));
+        vf4 yy = vmulq_f32(vaddq_f32(cx, cy), F4(0.5f));
+        st4(oyv, x, pl[1].fp16, vsubq_f32(yy, ysh));
+        if (oxv) st4(oxv, x, pl[0].fp16, vmulq_f32(vsubq_f32(cx, cy), F4(7)));
+        if (obv) st4(obv, x, pl[2].fp16, vsubq_f32(root4_pos(vmaxq_f32(
+            dot3_f32(vr, vg, vb, 0.24342269f, 0.20476745f, 0.55180986f),
+            F4(1e-12f))), yy));
+    }
+#endif
+    for (; x < w; x++) {
+        float vx = 0, yy = xyb1(r[x], g[x], b[x], oxv ? &vx : NULL);
+        st1(oyv, x, pl[1].fp16, yy - s->y_shift);
+        if (oxv) st1(oxv, x, pl[0].fp16, vx);
+        if (obv) st1(obv, x, pl[2].fp16, root(0.24342269f * r[x] +
+            0.20476745f * g[x] + 0.55180986f * b[x] + 0.0037930734f) - yy);
+    }
+}
+static void push(Scale *s) {
+    int w = s->w, y = s->y, slot = y % 12;
+    for (int img = 0; img < 2; img++) {
+#if S2_FP16
+        if (s->row_fp16) {
+            const f16 *r = (const f16 *)s->row + (size_t)img * 3 * w;
+            xyb_row_s1_f16(r, r + w, r + 2 * w,
+                raw_row(&s->plane[0], img, slot),
+                raw_row(&s->plane[1], img, slot), w, s->y_shift);
+            continue;
+        }
+#endif
+        const float *r = (const float *)s->row + (size_t)img * 3 * w;
+        xyb_row_f32(r, r + w, r + 2 * w, s, img, slot);
+    }
+    if (s->next && ((y & 1) || y == s->h - 1)) {
+        int nw = s->next->w, hw = w / 2; bool f16r = s->row_fp16;
+        float sc = f16r ? 0.0625f : 0.25f;
+        const char *pa = (y & 1) ? s->pair : s->row, *pb = s->row;
+        for (int c = 0; c < 6; c++) {
+            float *out = (float *)s->next->row + (size_t)c * nw;
+            size_t co = (size_t)c * w * (2 << !f16r);
+            const void *ap = pa + co, *bp = pb + co; int x = 0;
+#define DS_V(LD, ADD, PAD, MUL, S, N, a, b) MUL(PAD(ADD(LD((a) + 2 * x), \
+    LD((b) + 2 * x)), ADD(LD((a) + 2 * x + (N)), LD((b) + 2 * x + (N)))), S)
+#if S2_FP16
+            if (f16r) for (const f16 *ah = ap, *bh = bp; x + 8 <= hw; x += 8) {
+                vh8 rv = DS_V(vld1q_f16, vaddq_f16, vpaddq_f16, vmulq_f16,
+                              H8(0.0625f), 8, ah, bh);
+                vst1q_f32(out + x, vcvt_f32_f16(vget_low_f16(rv)));
+                vst1q_f32(out + x + 4, vcvt_high_f32_f16(rv));
+            }
+#endif
+#if FM_X86
+            for (const float *af = ap, *bf = bp; x + FM_VW <= hw; x += FM_VW)
+                FM_ST(out + x, ds_x86(FM_ADD(FM_LD(af + 2 * x),
+                    FM_LD(bf + 2 * x)), FM_ADD(FM_LD(af + 2 * x + FM_VW),
+                    FM_LD(bf + 2 * x + FM_VW)), FM_SET(0.25f)));
+#elif FM_NEON
+            if (!f16r) for (const float *af = ap, *bf = bp; x + 4 <= hw; x += 4)
+                vst1q_f32(out + x, DS_V(vld1q_f32, vaddq_f32, vpaddq_f32,
+                                        vmulq_f32, F4(0.25f), 4, af, bf));
+#endif
+#undef DS_V
+            for (; x < hw; x++) out[x] = (ld1(ap, 2 * x, f16r) +
+                ld1(ap, 2 * x + 1, f16r) + ld1(bp, 2 * x, f16r) +
+                ld1(bp, 2 * x + 1, f16r)) * sc;
+            if (w & 1) out[nw - 1] =
+                (ld1(ap, w - 1, f16r) + ld1(bp, w - 1, f16r)) * sc * 2;
+        }
+        push(s->next);
+    } else if (s->next) { void *t = s->row; s->row = s->pair; s->pair = t; }
+    for (int c = 0; c < 3; c++) if (s->plane[c].ssim || s->plane[c].edge)
+        horiz_row(&s->plane[c], w, slot);
+    maybe_quad(s, y); if (++s->y == s->h) flush_scale(s);
+}
+FNOI void load_pair_tail(const uint8_t *r0, const uint8_t *r1, void *oy0,
+                         void *oy1, void *dr, bool ds16, int x, int w,
+                         bool two, float ysh, bool lin) {
+    int st = lin ? 12 : 3, nw = (w + 1) / 2;
+    for (; x < w; x += 2) {
+        int nx = 1 + (x + 1 < w); float sum[3] = {0};
+        for (int row = 0; row <= two; row++) for (int i = 0; i < nx; i++) {
+            float rgb[3];
+            load_rgb1((row ? r1 : r0) + (size_t)(x + i) * st, lin, rgb);
+            st1(row ? oy1 : oy0, x + i, ds16,
+                xyb1(rgb[0], rgb[1], rgb[2], NULL) - ysh);
+            for (int k = 0; k < 3; k++) sum[k] += rgb[k];
+        }
+        if (dr) for (int k = 0; k < 3; k++)
+            st1((char *)dr + (size_t)k * nw * (2 << !ds16), x / 2, ds16,
+                sum[k] * (ds16 ? 4.0f : 1.0f) / (nx * (1 + two)));
+    }
+}
+#if FM_X86
+FINL void load_row_x86(const uint8_t *rp, float *op, float *df, int wm, int nw,
+                       const Scale *s, bool add, bool lin) {
+    fm_vf vysh = FM_SET(s->y_shift);
+    int st = lin ? 12 : 3;
+    for (int i = 0; i < wm; i += 2 * FM_VW) {
+        fm_vf v[2][3];
+        for (int h = 0; h < 2; h++) {
+            const uint8_t *p = rp + (size_t)(i + h * FM_VW) * st;
+            if (lin) load_rgb_f32_x86(p, &v[h][0], &v[h][1], &v[h][2]);
+            else load_rgb_u8_x86(p, &v[h][0], &v[h][1], &v[h][2], h);
+            fm_vf y = xyb_x86(v[h][0], v[h][1], v[h][2], NULL, s->signed_rgb);
+            FM_ST(op + i + h * FM_VW, FM_SUB(y, vysh));
+        }
+        for (int c = 0; c < 3; c++) {
+            float *dp = df + (size_t)c * nw + i / 2;
+            fm_vf s = ds_x86(v[0][c], v[1][c], FM_SET(0.25f));
+            FM_ST(dp, add ? FM_ADD(FM_LD(dp), s) : s);
         }
     }
-    if (y >= 4) measure(s, y - 4);
-    if (++s->y == s->h)
-        for (int i = s->h - 4; i < s->h; i++) measure(s, i);
 }
-
+#endif
+FINL void load_pair_core(const uint8_t *r0, const uint8_t *r1, void *oy0,
+                         void *oy1, void *dr, bool two, const Scale *s,
+                         bool lin) {
+    float ysh = s->y_shift;
+    bool ds16 = s->plane[1].fp16;
+    int x = 0, w = s->w;
+#if FM_X86
+    if (two && dr) {
+        int nw = (w + 1) / 2, wm = w & ~(2 * FM_VW - 1);
+        load_row_x86(r0, oy0, dr, wm, nw, s, false, lin);
+        load_row_x86(r1, oy1, dr, wm, nw, s, true, lin);
+        x = wm;
+    }
+#endif
+#if S2_FP16
+    if (two && ds16 && dr) {
+        int st = lin ? 12 : 3, nw = (w + 1) / 2; vh8 vysh = H8(ysh);
+        for (; x + 16 <= w; x += 16) {
+            vh8 s0[3], s1[3];
+            row16_f16(r0 + (size_t)x * st, (f16 *)oy0 + x, vysh, s0, lin);
+            row16_f16(r1 + (size_t)x * st, (f16 *)oy1 + x, vysh, s1, lin);
+            for (int c = 0; c < 3; c++) vst1q_f16(
+                (f16 *)dr + (size_t)c * nw + x / 2, vaddq_f16(s0[c], s1[c]));
+        }
+    }
+#endif
+    if (x < w) load_pair_tail(r0, r1, oy0, oy1, dr, ds16, x, w, two, ysh, lin);
+}
+#define DEF_LOAD_PAIR(N, L) FNOI void load_pair_##N(const uint8_t *r0, \
+    const uint8_t *r1, void *oy0, void *oy1, void *dr, \
+    bool two, const Scale *s) \
+    { load_pair_core(r0, r1, oy0, oy1, dr, two, s, L); }
+DEF_LOAD_PAIR(u8, false) DEF_LOAD_PAIR(f32, true)
+#undef DEF_LOAD_PAIR
 static double score(double v) {
     v *= 0.9562382616834844;
-    v = (6.248496625763138e-5 * v * v) * v +
-        2.326765642916932 * v - 0.020884521182843837 * v * v;
+    v = (6.248496625763138e-5 * v * v - 0.020884521182843837 * v +
+         2.326765642916932) * v;
     return v > 0 ? 100.0 - 10.0 * pow(v, 0.6276336467831387) : 100.0;
 }
-
-static float sample(const Scale *s, int x, int y, int w, int h) {
-    const float fx = (float)x * s->w / w, fy = (float)y * s->h / h;
-    const int x0 = (int)fx, y0 = (int)fy;
-    const int x1 = x0 + (x0 + 1 < s->w);
-    const int y1 = y0 + (y0 + 1 < s->h);
-    const float dx = fx - x0, dy = fy - y0;
-    const float a = s->error[(size_t)y0 * s->w + x0] * (1 - dx) +
-        s->error[(size_t)y0 * s->w + x1] * dx;
-    const float b = s->error[(size_t)y1 * s->w + x0] * (1 - dx) +
-        s->error[(size_t)y1 * s->w + x1] * dx;
-    return a * (1 - dy) + b * dy;
-}
-
 static void render_map(Scale *s, int count, uint32_t *out, int w, int h) {
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
         float v = 0;
-        for (int i = 0; i < count && i < 3; i++)
-            v += sample(&s[i], x, y, w, h);
-        const int index = (int)(255 * fmin(fmax(1 - score(v) / 100, 0), 1));
-        out[(size_t)y * w + x] = TURBO_COLORMAP[index];
+        for (int i = 0; i < count && i < 3; i++) {
+            int sw = s[i].w, sh = s[i].h;
+            float fx = (float)x * sw / w, fy = (float)y * sh / h;
+            int x0 = imin((int)fx, sw - 1), y0 = imin((int)fy, sh - 1);
+            int x1 = x0 + (x0 + 1 < sw), y1 = y0 + (y0 + 1 < sh);
+            float dx = x1 == x0 ? 0 : fx - x0, dy = y1 == y0 ? 0 : fy - y0;
+            const float *r0 = s[i].error + (size_t)y0 * sw;
+            const float *r1 = s[i].error + (size_t)y1 * sw;
+            v += (r0[x0] * (1 - dx) + r0[x1] * dx) * (1 - dy) +
+                 (r1[x0] * (1 - dx) + r1[x1] * dx) * dy;
+        }
+        out[(size_t)y * w + x] =
+            TURBO_COLORMAP[(int)(255 * fclip(1 - score(v) / 100, 0, 1))];
     }
 }
-
-static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
-                          const FmetricsImg *dist, double *result,
-                          uint32_t *map)
-{
-    if (!ws || !ref || !dist || !result || !ref->data || !dist->data)
-        return FMETRICS_ERR_INVALID_ARGUMENT;
-    if (!ref->width || !ref->height || ref->width > INT_MAX - 16 ||
-        ref->height > INT_MAX - 16) return FMETRICS_ERR_INVALID_ARGUMENT;
-    if (ref->width != dist->width || ref->height != dist->height)
-        return FMETRICS_ERR_DIMENSION_MISMATCH;
-    FmetricsErr err = fmetrics_validate_rgb(ref);
-    if (err != FMETRICS_OK) return err;
-    err = fmetrics_validate_rgb(dist);
-    if (err != FMETRICS_OK) return err;
-    const int w = (int)ref->width, h = (int)ref->height;
-    const size_t pixels = (size_t)w * h;
-    if ((size_t)w > (SIZE_MAX - 4096) / 1024 ||
-        (map && pixels > (SIZE_MAX - (size_t)w * 1024 - 4096) / 8))
-        return FMETRICS_ERR_OUT_OF_MEMORY;
-    const size_t size = (size_t)w * 1024 + 4096 + (map ? pixels * 8 : 0);
-    if (!workspace_reserve(ws, size)) return FMETRICS_ERR_OUT_OF_MEMORY;
-    Scale scales[5] = {0};
-    int count = 0, sw = w, sh = h;
-    for (int level = 0; level <= 4; level++) {
-        if (level) {
-            sw = (sw + 1) / 2;
-            sh = (sh + 1) / 2;
-        }
-        if (sw < 8 || sh < 8) break;
+static float est_y_shift(const FmetricsImg *img) {
+    int w = (int)img->width, h = (int)img->height;
+    bool lin = fmetrics_is_linear(img); float ymin = 1e30f, ymax = -1e30f;
+    for (int ky = 0; ky < 4; ky++) for (int kx = 0; kx < 4; kx++) {
+        float rgb[3];
+        load_rgb1((const uint8_t *)img->data + ((size_t)(ky * 2 + 1) * h / 8) *
+            img->stride + ((size_t)(kx * 2 + 1) * w / 8) * (lin ? 12 : 3),
+            lin, rgb);
+        float oy = xyb1(rgb[0], rgb[1], rgb[2], NULL);
+        ymin = fminf(ymin, oy); ymax = fmaxf(ymax, oy);
+    }
+    return 0.5f * (ymin + ymax);
+}
+static int setup_scales(Scale scales[5], int w, int h, bool sdr, float ysh,
+                        bool map, ScratchBuffer *sc, size_t *sz) {
+    int count = 0;
+#define SC_A(n) (sc ? scratch_alloc(sc, (n)) : \
+                 (*sz += ((n) + 63) & ~(size_t)63, (void *)NULL))
+    for (int lv = 0; lv <= 4 && w >= 8 && h >= 8;
+         lv++, w = (w + 1) / 2, h = (h + 1) / 2) {
         Scale *s = &scales[count++];
-        s->w = sw;
-        s->h = sh;
-        s->level = level;
-        s->row = scratch_alloc(&ws->scratch, (size_t)sw * 6 * 4);
-        s->pair = scratch_alloc(&ws->scratch, (size_t)sw * 6 * 4);
-        s->tmp = scratch_alloc(&ws->scratch, (size_t)sw * 4 * 4);
-        if (map && level < 3) {
-            s->error = scratch_alloc(&ws->scratch, (size_t)sw * sh * 4);
-            memset(s->error, 0, (size_t)sw * sh * 4);
+        *s = (Scale){.w = w, .h = h, .level = lv, .y_shift = ysh,
+                     .row_fp16 = S2_FP16 && sdr && lv == 1};
+        if (lv) {
+            size_t rb = (size_t)w * (s->row_fp16 ? 12 : 24);
+            s->row = SC_A(rb); s->pair = SC_A(rb);
         }
+        if (map && lv < 3 && (s->error = SC_A((size_t)w * h * 4)))
+            memset(s->error, 0, (size_t)w * h * 4);
         for (int c = 0; c < 3; c++) {
             Plane *p = &s->plane[c];
-            const double *wt = weight + c * 36 + level * 6;
-            p->ssim = wt[0] > 0.01 || wt[3] > 0.01;
-            p->edge = wt[1] > 0.01 || wt[4] > 0.01 ||
-                wt[2] > 0.01 || wt[5] > 0.01;
+            const double *wt = weight + c * 36 + lv * 6;
+            p->ssim = wt[0] + wt[3] > 0.01;
+            p->edge = wt[1] + wt[2] + wt[4] + wt[5] > 0.01;
             if (!p->ssim && !p->edge) continue;
-            for (int i = 0; i < 6; i++) {
-                if (!p->ssim && (i == 2 || i == 3)) continue;
-                p->ring[i] = scratch_alloc(&ws->scratch, (size_t)sw * 9 * 4);
+            p->fp16 = S2_FP16 && sdr && lv <= 3 && wt[0] < 50;
+            p->mode = !p->edge ? 0 : !p->ssim ? 1 : wt[4] < 0.01 ? 2 : 3;
+            int lp = p->fp16 ? 8 : FM_VW, esz = p->fp16 ? 2 : 4;
+            p->wp = (w + lp - 1) & ~(lp - 1); p->raw_stride = p->wp + lp + 16;
+            for (int k = 0; k < 2; k++) {
+                char *b = SC_A(((size_t)p->raw_stride * 12 + lp) * esz);
+                if (sc) p->raw[k] = b + lp * esz;
             }
+            p->ring_h = SC_A((size_t)p->wp * (p->ssim ? 4 : 2) * 12 * esz);
         }
         if (count > 1) scales[count - 2].next = s;
     }
-    if (count) {
-        float lut[256];
-        for (int i = 0; i < 256; i++)
-            lut[i] = fmetrics_srgb_linear(i / 255.0f);
-        const FmetricsImg *images[2] = {ref, dist};
-        for (int y = 0; y < h; y++) {
-            for (int img = 0; img < 2; img++) {
-                const FmetricsImg *in = images[img];
-                const uint8_t *row = (const uint8_t *)in->data +
-                    (size_t)y * in->stride;
-                for (int c = 0; c < 3; c++) {
-                    float *out = scales[0].row + (size_t)(img * 3 + c) * w;
-                    if (fmetrics_is_linear(in)) {
-                        for (int x = 0; x < w; x++)
-                            memcpy(out + x, row + ((size_t)x * 3 + c) * 4, 4);
-                    } else for (int x = 0; x < w; x++)
-                        out[x] = lut[row[(size_t)x * 3 + c]];
-                }
-            }
-            push(&scales[0]);
-        }
+#undef SC_A
+    return count;
+}
+static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
+                           const FmetricsImg *dist, double *result,
+                           uint32_t *map) {
+    if (!ws || !ref || !dist || !result || !ref->data || !dist->data)
+        return FMETRICS_ERR_INVALID_ARGUMENT;
+    if (ref->width != dist->width || ref->height != dist->height)
+        return FMETRICS_ERR_DIMENSION_MISMATCH;
+    FmetricsErr err;
+    bool signed_rgb = false;
+    float peak = 1;
+    if ((err = fmetrics_validate_limit(ref, 0x7e800000u, &signed_rgb, &peak)) ||
+        (err = fmetrics_validate_limit(dist, 0x7e800000u, &signed_rgb, &peak)))
+        return err;
+    int w = (int)ref->width, h = (int)ref->height;
+    if ((size_t)w > (SIZE_MAX - 65536) / 2560 ||
+        (map && (size_t)w * h > (SIZE_MAX - (size_t)w * 2560 - 65536) / 8))
+        return FMETRICS_ERR_OUT_OF_MEMORY;
+    if (fmetrics_same_pixels(ref, dist)) {
+        *result = 100;
+        if (map) for (size_t i = 0; i < (size_t)w * h; i++)
+            map[i] = TURBO_COLORMAP[0];
+        return FMETRICS_OK;
     }
-
+    float y_shift = est_y_shift(ref);
+    bool sdr = S2_FP16 && !signed_rgb && peak <= 1;
+    if (sdr && fabsf(est_y_shift(dist) - y_shift) > 0.125f) sdr = false;
+    Scale scales[5] = {0}; size_t size = 0;
+    setup_scales(scales, w, h, sdr, y_shift, map != NULL, NULL, &size);
+    if (!workspace_reserve(ws, size)) return FMETRICS_ERR_OUT_OF_MEMORY;
+    int count = setup_scales(scales, w, h, sdr, y_shift, map != NULL,
+                             &ws->scratch, NULL);
+    for (int i = 0; i < count; i++) scales[i].signed_rgb = signed_rgb;
     double total = 0;
-    for (int i = 0; i < count; i++) for (int c = 0; c < 3; c++) {
-        const Scale *s = &scales[i];
-        const double n = (double)s->w * s->h;
-        for (int j = 0; j < 6; j++) {
-            double v = s->plane[c].sum[j] / n;
-            if (j >= 3) v = sqrt(sqrt(v));
-            total += weight[c * 36 + s->level * 6 + j] * v;
+    if (count) {
+        Scale *s0 = &scales[0]; Plane *py = &s0->plane[1];
+        int nw = s0->next ? s0->next->w : 0;
+        bool ds16 = py->fp16;
+        for (int y = 0; y < h; y += 2) {
+            int two = y + 1 < h, y1 = y + two;
+            for (int img = 0; img < 2; img++) {
+                const FmetricsImg *in = img ? dist : ref;
+                const uint8_t *d = in->data;
+                void *dr = s0->next ? (char *)s0->next->row +
+                    (size_t)img * 3 * nw * (2 << !ds16) : NULL;
+                (fmetrics_is_linear(in) ? load_pair_f32 : load_pair_u8)(
+                    d + (size_t)y * in->stride, d + (size_t)y1 * in->stride,
+                    raw_row(py, img, y % 12), raw_row(py, img, y1 % 12),
+                    dr, two, s0);
+            }
+            horiz_row(py, w, y % 12); if (two) horiz_row(py, w, y1 % 12);
+            maybe_quad(s0, y1); if (s0->next) push(s0->next);
         }
+        flush_scale(s0);
+        for (int i = 0; i < count; i++) for (int c = 0; c < 3; c++)
+            for (int j = 0; j < 6; j++) {
+                Scale *s = &scales[i];
+                double v = s->plane[c].sum[j] / ((double)s->w * s->h);
+                total += weight[c * 36 + s->level * 6 + j] *
+                    (j >= 3 ? sqrt(sqrt(v)) : v);
+            }
     }
-    *result = score(total);
+    if (!fmetrics_finite(total) || !fmetrics_finite(*result = score(total)))
+        return FMETRICS_ERR_INVALID_ARGUMENT;
     if (map) render_map(scales, count, map, w, h);
     return FMETRICS_OK;
 }
-
-FmetricsErr fmetrics_ssimu2_cmp(FmetricsWorkspace *workspace,
-                              const FmetricsImg *reference,
-                              const FmetricsImg *distorted, double *result)
-{
-    return compute(workspace, reference, distorted, result, NULL);
-}
-
-FmetricsErr fmetrics_ssimu2_cmp_map(FmetricsWorkspace *workspace,
-                                  const FmetricsImg *reference,
-                                  const FmetricsImg *distorted, double *result,
-                                  uint32_t *error_map)
-{
+FmetricsErr fmetrics_ssimu2_cmp(FmetricsWorkspace *ws, const FmetricsImg *ref,
+                                const FmetricsImg *dist, double *result)
+{ return compute(ws, ref, dist, result, NULL); }
+FmetricsErr fmetrics_ssimu2_cmp_map(FmetricsWorkspace *ws,
+    const FmetricsImg *ref, const FmetricsImg *dist, double *result,
+    uint32_t *error_map) {
     if (!error_map) return FMETRICS_ERR_INVALID_ARGUMENT;
-    return compute(workspace, reference, distorted, result, error_map);
+    return compute(ws, ref, dist, result, error_map);
 }

@@ -35,6 +35,51 @@ def test_identical_images():
     assert result == pytest.approx((10.0, 0.0))
 
 
+def test_black_and_white(images):
+    black, white = images
+    white.fill(255)
+    expected = (0.01**2 / (16**2 + 0.01**2)) ** 0.1333
+    assert fmetrics.iwssim(black, white) == pytest.approx(expected, abs=1e-4)
+    assert fmetrics.msssim(black, white) == pytest.approx(0.2929, abs=5e-4)
+    black, white = black[:128, :128], white[:128, :128]
+    white[:, :32] = white[:, 64:96] = 0
+    assert fmetrics.msssim(black, white) == pytest.approx(0.0468, abs=5e-4)
+    score, _ = fmetrics.ssimu2_map(black, white)
+    assert score == pytest.approx(fmetrics.ssimu2(black, white), rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    "period,level,expected", [(25, 22, 0.252), (8, 128, 0.857)]
+)
+def test_iwssim_stripes(images, period, level, expected):
+    ref, _ = images
+    ref[:, np.arange(192) % period < period // 2] = level
+    assert fmetrics.iwssim(ref, level - ref) == pytest.approx(expected, abs=0.025)
+
+
+def test_iwssim_shifted_edge(images):
+    ref, dist = images
+    ref[:, :96] = dist[:, :98] = 64
+    ref[:, 96:] = dist[:, 98:] = 192
+    assert fmetrics.iwssim(ref, dist) == pytest.approx(0.623, abs=0.04)
+
+
+def test_ssimu2_signed_zero():
+    ref = np.full((16, 16, 3), 0.015, dtype=np.float32)
+    dist = np.full_like(ref, 0.783)
+    ref[0, 0, 0] = 0.0
+    score = fmetrics.ssimu2(ref, dist)
+    ref[0, 0, 0] = -0.0
+    assert score == fmetrics.ssimu2(ref, dist) == pytest.approx(49.78, abs=0.03)
+
+
+def test_butteraugli_high_intensity():
+    ref = np.zeros((32, 32, 3), dtype=np.uint8)
+    ref[::2, 1::2] = ref[1::2, ::2] = 255
+    score = fmetrics.butteraugli(ref, 255 - ref, intensity_target=1e9)
+    assert score == pytest.approx(560.8, abs=0.3)
+
+
 def test_distorted_images(images):
     reference, distorted = images
     scores = (
@@ -117,7 +162,12 @@ def test_float32(images):
     reference, distorted = images
     reference = reference.astype(np.float32) / 255.0
     distorted = distorted.astype(np.float32) / 255.0
+    distorted[80:112, 80:112, 1:] = -0.1
     assert math.isfinite(fmetrics.ssimu2(reference, distorted))
+    reference[:, :, 0] = 1
+    distorted[:] = reference
+    distorted[0, 0, 1] = -1e-14
+    assert fmetrics.ssimu2(reference, distorted) == pytest.approx(100)
 
 
 def test_invalid_shape():

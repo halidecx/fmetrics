@@ -143,7 +143,7 @@ static __attribute__((noinline)) void hblur4_9(
     fm_vf ap = FM_LD(a - 4), bp = FM_LD(b - 4);
     fm_vf cp = ap * bp, dp = (ap - bp) * (ap - bp);
 #if defined(__clang__)
-#pragma clang loop unroll(disable)
+#pragma clang loop unroll_count(4)
 #endif
     for (int x = 0; x < s; x += FM_VW) {
         fm_vf ac = FM_LD(a + x), bc = FM_LD(b + x);

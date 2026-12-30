@@ -209,6 +209,21 @@ static inline void fmetrics_luma_row(const FmetricsImg *const img,
                 v = _mm256_madd_epi16(v, w16);
                 FM_ST(dst + x, FM_MUL(FM_CVT_IF(v), vsc));
             }
+#elif FM_X86
+            const fm_vi wrb = FM_ISET(9798 | (3735 << 16));
+            for (; x + 5 <= w; x += 4) {
+                const uint8_t *p = row + x * 3;
+                fm_vi lo = _mm_unpacklo_epi32(_mm_loadu_si32(p),
+                                              _mm_loadu_si32(p + 3));
+                fm_vi hi = _mm_unpacklo_epi32(_mm_loadu_si32(p + 6),
+                                              _mm_loadu_si32(p + 9));
+                fm_vi v = _mm_unpacklo_epi64(lo, hi);
+                fm_vi rb = _mm_and_si128(v, FM_ISET(0xff00ff));
+                fm_vi g = _mm_and_si128(_mm_srli_epi32(v, 8), FM_ISET(255));
+                fm_vi l = FM_IADD(_mm_madd_epi16(rb, wrb),
+                                  _mm_madd_epi16(g, FM_ISET(19235)));
+                FM_ST(dst + x, FM_MUL(FM_CVT_IF(l), FM_SET(scale / 32768)));
+            }
 #endif
             for (; x < w; x++) dst[x] = kr * row[x * 3] +
                 kg * row[x * 3 + 1] + kb * row[x * 3 + 2];

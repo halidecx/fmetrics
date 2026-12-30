@@ -35,6 +35,19 @@ def test_identical_images():
     assert result == pytest.approx((10.0, 0.0))
 
 
+def test_black_and_white(images):
+    black, white = images
+    white.fill(255)
+    expected = (0.01**2 / (16**2 + 0.01**2)) ** 0.1333
+    assert fmetrics.iwssim(black, white) == pytest.approx(expected, abs=1e-4)
+    assert fmetrics.msssim(black, white) == pytest.approx(0.2929, abs=5e-4)
+    black, white = black[:128, :128], white[:128, :128]
+    white[:, :32] = white[:, 64:96] = 0
+    assert fmetrics.msssim(black, white) == pytest.approx(0.0468, abs=5e-4)
+    score, _ = fmetrics.ssimu2_map(black, white)
+    assert score == pytest.approx(fmetrics.ssimu2(black, white), rel=1e-6)
+
+
 def test_distorted_images(images):
     reference, distorted = images
     scores = (
@@ -117,6 +130,7 @@ def test_float32(images):
     reference, distorted = images
     reference = reference.astype(np.float32) / 255.0
     distorted = distorted.astype(np.float32) / 255.0
+    distorted[80:112, 80:112, 1:] = -0.1
     assert math.isfinite(fmetrics.ssimu2(reference, distorted))
 
 

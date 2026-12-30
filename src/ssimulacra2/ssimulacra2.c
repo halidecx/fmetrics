@@ -4,12 +4,12 @@
 #include "../common/util.h"
 #define FINL static inline __attribute__((always_inline))
 #define FNOI static __attribute__((noinline))
-#if defined(__ARM_NEON)
+#if FM_NEON
 #include <arm_neon.h>
 typedef float32x4_t vf4;
 #define F4(x) vdupq_n_f32(x)
 #endif
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if FM_NEON && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #define S2_FP16 1
 typedef __fp16 f16;
 typedef float16x8_t vh8;
@@ -113,6 +113,14 @@ static inline void ssim_edge_1(float m1, float m2, float cr, float sq, float a,
     (a)[-i] = (a)[i]; (a)[(w) - 1 + i] = (a)[(w) - 1 - i]; \
     (b)[-i] = (b)[i]; (b)[(w) - 1 + i] = (b)[(w) - 1 - i]; }
 
+#if FM_X86 || FM_NEON
+#define MAP_ADD(K) do { if (err) { \
+    float *out = err + (size_t)q * w + x; \
+    float weight = (float)(wt[K] + wt[(K) + 3]); \
+    int n = imin(FM_VW, w - x); \
+    for (int i = 0; i < n; i++) out[i] += _v[i] * weight; \
+} } while (0)
+#endif
 #if FM_X86
 #if FM_AVX2
 #define FM_X(op) _mm256_##op
@@ -198,10 +206,12 @@ static inline void vblur_q1_x86(const void *const *r, int off, fm_vf a[4]) {
 }
 FINL void mq_x86_step(const void *const *r, const void *const *a,
                       const void *const *b, int x, int off, int mode,
-                      bool tail, fm_vf tm, fm_vf acc[6]) {
+                      bool tail, fm_vf tm, fm_vf acc[6], float *err, int w,
+                      const double *wt) {
     fm_vf z = FM_ZERO(), c0 = FM_SET(9e-4f), m1[4], m2[4], cr[4], sq[4];
     vblur_q1_x86(r, off, m1); vblur_q1_x86(r, off + FM_VW, m2);
 #define AC(V, K, S) do { fm_vf _v = (V); if (tail) _v = FM_AND(_v, tm); \
+    MAP_ADD(K); \
     fm_vf _v2 = FM_MUL(_v, _v); if (S) acc[K] = FM_ADD(acc[K], _v); \
     acc[(K) + 3] = FM_FMA(acc[(K) + 3], _v2, _v2); } while (0)
     if (mode) for (int q = 0; q < 4; q++) {
@@ -225,24 +235,26 @@ FINL void mq_x86_step(const void *const *r, const void *const *a,
 #undef AC
 }
 FINL void mq_x86_core(const void *const *r, const void *const *a,
-                      const void *const *b, int w, double sum[6], int mode) {
+                      const void *const *b, int w, double sum[6], int mode,
+                      float *err, const double *wt) {
     static const uint32_t TM[16] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
     fm_vf z = FM_ZERO(), acc[6] = {z, z, z, z, z, z};
     int x = 0, off = 0, step = (mode != 1 ? 4 : 2) * FM_VW;
     for (int wm = w & ~(FM_VW - 1); x < wm; x += FM_VW, off += step)
-        mq_x86_step(r, a, b, x, off, mode, false, z, acc);
+        mq_x86_step(r, a, b, x, off, mode, false, z, acc, err, w, wt);
     if (x < w) mq_x86_step(r, a, b, x, off, mode, true,
-                           FM_CAST_IF(FM_ILD(TM + 8 - (w - x))), acc);
+                           FM_CAST_IF(FM_ILD(TM + 8 - (w - x))), acc,
+                           err, w, wt);
     for (int i = 0; i < 6; i++) sum[i] += fm_hsum(acc[i]);
 }
 #define DEF_MQ_X86(M) FNOI void mq_x86_m##M(const void *const *r, \
     const void *const *a, const void *const *b, int w, double sum[6]) \
-    { mq_x86_core(r, a, b, w, sum, M); }
+    { mq_x86_core(r, a, b, w, sum, M, NULL, NULL); }
 DEF_MQ_X86(0) DEF_MQ_X86(1) DEF_MQ_X86(2) DEF_MQ_X86(3)
 #undef DEF_MQ_X86
 #endif
 
-#if defined(__ARM_NEON)
+#if FM_NEON
 #define HORIZ_0(V, LD, SUB, MUL, ML, k) \
     V ac = LD(a + x), bc = LD(b + x), dc = SUB(ac, bc), h0 = ML(ac, k, 0), \
       h1 = ML(bc, k, 0), h2 = ML(MUL(ac, bc), k, 0), h3 = ML(MUL(dc, dc), k, 0)
@@ -290,7 +302,8 @@ static inline void vblur4_p2(const void *const *r, int o, vf4 k03, vf4 k4,
 #undef F4K
 }
 FINL void mp_f32_core(const void *const *r, const void *const *a,
-                      const void *const *b, int w, double sum[6], int mode) {
+                      const void *const *b, int w, double sum[6], int mode,
+                      float *err, const double *wt) {
     bool ssim = mode != 1, edge = mode != 0;
     vf4 k03 = vld1q_f32(K32), k4 = F4(K32[4]), z = F4(0), c0 = F4(9e-4f);
     vf4 acc[6] = {z, z, z, z, z, z}; int n = w & 3, step = ssim ? 16 : 8;
@@ -300,6 +313,7 @@ FINL void mp_f32_core(const void *const *r, const void *const *a,
         vblur4_p2(r, off, k03, k4, m1, m2);
 #define A4(v, k) do { vf4 _v = (v); if (__builtin_expect(tail, 0)) \
     _v = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(_v), tm)); \
+    MAP_ADD(k); \
     vf4 _v2 = vmulq_f32(_v, _v); acc[k] = vaddq_f32(acc[k], _v); \
     acc[(k) + 3] = vfmaq_f32(acc[(k) + 3], _v2, _v2); } while (0)
         if (edge) for (int q = 0; q < 2; q++) {
@@ -324,7 +338,7 @@ FINL void mp_f32_core(const void *const *r, const void *const *a,
 }
 #define DEF_MP_F32(M) FNOI void mp_f32_m##M(const void *const *r, \
     const void *const *a, const void *const *b, int w, double sum[6]) \
-    { mp_f32_core(r, a, b, w, sum, M); }
+    { mp_f32_core(r, a, b, w, sum, M, NULL, NULL); }
 DEF_MP_F32(0) DEF_MP_F32(1) DEF_MP_F32(3)
 #undef DEF_MP_F32
 #endif
@@ -546,7 +560,7 @@ static void horiz_row(Plane *p, int w, int slot) {
     float *a = raw_row(p, 0, slot), *b = raw_row(p, 1, slot);
     PAD_ROWS(a, b, w); for (int i = w + 4; i < wp + FM_VW; i++) a[i] = b[i] = 0;
     float *restrict dst = ring_row(p, slot);
-#if defined(__ARM_NEON)
+#if FM_NEON
     vf4 k03 = vld1q_f32(K32), k4 = F4(K32[4]);
     for (int x = 0; x < wp; x += 4, dst += (ssim ? 16 : 8)) {
         HORIZ_0(vf4, vld1q_f32, vsubq_f32, vmulq_f32, vmulq_laneq_f32, k03);
@@ -579,9 +593,9 @@ static void horiz_row(Plane *p, int w, int slot) {
         }
 #endif
 }
-static void measure_one(Scale *s, int y) {
+static void measure_one(Scale *s, int y, int first, int end) {
     int w = s->w; float *err = s->error ? s->error + (size_t)y * w : NULL;
-    for (int c = 0; c < 3; c++) {
+    for (int c = first; c < end; c++) {
         Plane *p = &s->plane[c];
         if (!p->ssim && !p->edge) continue;
         const double *wt = weight + c * 36 + s->level * 6;
@@ -629,47 +643,58 @@ static void measure_one(Scale *s, int y) {
     }
 }
 static void measure_quad(Scale *s, int y) {
-#if defined(__ARM_NEON) || FM_X86
-    if (!s->error) {
-        int rows[12];
-        for (int k = 0; k < 12; k++) rows[k] = reflect(y + k - 4, s->h) % 12;
-        for (int c = 0; c < 3; c++) {
-            Plane *p = &s->plane[c];
-            if (!p->ssim && !p->edge) continue;
-            const void *rp[12], *ap[4], *bp[4];
-            for (int k = 0; k < 12; k++) rp[k] = ring_row(p, rows[k]);
-            for (int i = 0; i < 4; i++)
-                ap[i] = raw_row(p, 0, (y + i) % 12),
-                bp[i] = raw_row(p, 1, (y + i) % 12);
+#if FM_NEON || FM_X86
+    int rows[12];
+    for (int k = 0; k < 12; k++) rows[k] = reflect(y + k - 4, s->h) % 12;
+    for (int c = 0; c < 3; c++) {
+        Plane *p = &s->plane[c];
+        if (!p->ssim && !p->edge) continue;
+        const void *rp[12], *ap[4], *bp[4];
+        for (int k = 0; k < 12; k++) rp[k] = ring_row(p, rows[k]);
+        for (int i = 0; i < 4; i++)
+            ap[i] = raw_row(p, 0, (y + i) % 12),
+            bp[i] = raw_row(p, 1, (y + i) % 12);
 #if S2_FP16
-            if (p->fp16) {
-                int wm = s->w & ~7;
-                if (wm) (p->mode == 2 ? mq_f16_m2 : p->mode == 3 ?
-                         mq_f16_m3 : mq_f16_m0)(rp, ap, bp, wm, p->sum);
-                if (s->w & 7)
-                    mq_f16_tail(rp, ap, bp, wm, s->w, p->edge, p->sum);
+        if (p->fp16) {
+            if (s->error) {
+                for (int i = 0; i < 4; i++) measure_one(s, y + i, c, c + 1);
                 continue;
             }
+            int wm = s->w & ~7;
+            if (wm) (p->mode == 2 ? mq_f16_m2 : p->mode == 3 ?
+                     mq_f16_m3 : mq_f16_m0)(rp, ap, bp, wm, p->sum);
+            if (s->w & 7)
+                mq_f16_tail(rp, ap, bp, wm, s->w, p->edge, p->sum);
+            continue;
+        }
 #endif
 #if FM_X86
-            (!s->level && p->mode == 2 ? mq_x86_m2 : p->mode == 0 ? mq_x86_m0 :
-             p->mode == 1 ? mq_x86_m1 : mq_x86_m3)(rp, ap, bp, s->w, p->sum);
+        int m = s->level && p->mode == 2 ? 3 : p->mode;
+        if (s->error)
+            mq_x86_core(rp, ap, bp, s->w, p->sum, m,
+                s->error + (size_t)y * s->w,
+                weight + c * 36 + s->level * 6);
+        else (m == 2 ? mq_x86_m2 : m == 0 ? mq_x86_m0 :
+              m == 1 ? mq_x86_m1 : mq_x86_m3)(rp, ap, bp, s->w, p->sum);
 #else
-            for (int q = 0; q < 4; q += 2) (p->mode == 0 ? mp_f32_m0 :
-                p->mode == 1 ? mp_f32_m1 : mp_f32_m3)(rp + q, ap + q, bp + q,
-                s->w, p->sum);
-#endif
+        for (int q = 0; q < 4; q += 2) {
+            if (s->error) mp_f32_core(rp + q, ap + q, bp + q,
+                s->w, p->sum, p->mode, s->error + (size_t)(y + q) * s->w,
+                weight + c * 36 + s->level * 6);
+            else (p->mode == 0 ? mp_f32_m0 : p->mode == 1 ? mp_f32_m1 :
+                  mp_f32_m3)(rp + q, ap + q, bp + q, s->w, p->sum);
         }
-        return;
-    }
 #endif
-    for (int i = 0; i < 4; i++) measure_one(s, y + i);
+    }
+#else
+    for (int i = 0; i < 4; i++) measure_one(s, y + i, 0, 3);
+#endif
 }
 static inline void maybe_quad(Scale *s, int y)
 { if (y >= 7 && s->my + 3 <= y - 4) { measure_quad(s, s->my); s->my += 4; } }
 static inline void flush_scale(Scale *s) {
     while (s->my + 3 < s->h) { measure_quad(s, s->my); s->my += 4; }
-    while (s->my < s->h) measure_one(s, s->my++);
+    while (s->my < s->h) measure_one(s, s->my++, 0, 3);
 }
 static void xyb_row_f32(const float *r, const float *g, const float *b,
                         Scale *s, int img, int slot) {
@@ -694,7 +719,7 @@ static void xyb_row_f32(const float *r, const float *g, const float *b,
             dot3_x86(vr, vg, vb, 0.24342269f, 0.20476745f, 0.55180986f),
             FM_SET(1e-12f))), yy));
     }
-#elif defined(__ARM_NEON)
+#elif FM_NEON
     vf4 one = F4(1.0f), ysh = F4(s->y_shift);
     for (; x + 4 <= w; x += 4) {
         vf4 vr = vld1q_f32(r + x), vg = vld1q_f32(g + x), vb = vld1q_f32(b + x);
@@ -759,7 +784,7 @@ static void push(Scale *s) {
                 FM_ST(out + x, ds_x86(FM_ADD(FM_LD(af + 2 * x),
                     FM_LD(bf + 2 * x)), FM_ADD(FM_LD(af + 2 * x + FM_VW),
                     FM_LD(bf + 2 * x + FM_VW)), FM_SET(0.25f)));
-#elif defined(__ARM_NEON)
+#elif FM_NEON
             if (!f16r) for (const float *af = ap, *bf = bp; x + 4 <= hw; x += 4)
                 vst1q_f32(out + x, DS_V(vld1q_f32, vaddq_f32, vpaddq_f32,
                                         vmulq_f32, F4(0.25f), 4, af, bf));
@@ -786,7 +811,7 @@ FNOI void load_pair_tail(const uint8_t *r0, const uint8_t *r1, void *oy0,
         for (int row = 0; row <= two; row++) for (int i = 0; i < nx; i++) {
             float rgb[3];
             load_rgb1((row ? r1 : r0) + (size_t)(x + i) * st, lin, rgb);
-            st1(row ? oy1 : oy0, x + i, S2_FP16,
+            st1(row ? oy1 : oy0, x + i, ds16,
                 xyb1(rgb[0], rgb[1], rgb[2], NULL) - ysh);
             for (int k = 0; k < 3; k++) sum[k] += rgb[k];
         }
@@ -875,7 +900,7 @@ static void render_map(Scale *s, int count, uint32_t *out, int w, int h) {
             TURBO_COLORMAP[(int)(255 * fclip(1 - score(v) / 100, 0, 1))];
     }
 }
-static float est_y_shift(const FmetricsImg *img, bool *sdr) {
+static float est_y_shift(const FmetricsImg *img) {
     int w = (int)img->width, h = (int)img->height;
     bool lin = fmetrics_is_linear(img); float ymin = 1e30f, ymax = -1e30f;
     for (int ky = 0; ky < 4; ky++) for (int kx = 0; kx < 4; kx++) {
@@ -886,7 +911,7 @@ static float est_y_shift(const FmetricsImg *img, bool *sdr) {
         float oy = xyb1(rgb[0], rgb[1], rgb[2], NULL);
         ymin = fminf(ymin, oy); ymax = fmaxf(ymax, oy);
     }
-    *sdr = !lin || (ymax <= 1.05f && ymin >= 0); return 0.5f * (ymin + ymax);
+    return 0.5f * (ymin + ymax);
 }
 static int setup_scales(Scale scales[5], int w, int h, bool sdr, float ysh,
                         bool map, ScratchBuffer *sc, size_t *sz) {
@@ -910,7 +935,7 @@ static int setup_scales(Scale scales[5], int w, int h, bool sdr, float ysh,
             p->ssim = wt[0] + wt[3] > 0.01;
             p->edge = wt[1] + wt[2] + wt[4] + wt[5] > 0.01;
             if (!p->ssim && !p->edge) continue;
-            p->fp16 = S2_FP16 && (!lv || (sdr && lv <= 3 && wt[0] < 50));
+            p->fp16 = S2_FP16 && sdr && lv <= 3 && wt[0] < 50;
             p->mode = !p->edge ? 0 : !p->ssim ? 1 : wt[4] < 0.01 ? 2 : 3;
             int lp = p->fp16 ? 8 : FM_VW, esz = p->fp16 ? 2 : 4;
             p->wp = (w + lp - 1) & ~(lp - 1); p->raw_stride = p->wp + lp + 16;
@@ -933,8 +958,10 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
     if (ref->width != dist->width || ref->height != dist->height)
         return FMETRICS_ERR_DIMENSION_MISMATCH;
     FmetricsErr err;
-    if ((err = fmetrics_validate_rgb_sum4(ref)) ||
-        (err = fmetrics_validate_rgb_sum4(dist))) return err;
+    bool sdr = S2_FP16;
+    bool *check = S2_FP16 ? &sdr : NULL;
+    if ((err = fmetrics_validate_limit(ref, 0x7e800000u, check)) ||
+        (err = fmetrics_validate_limit(dist, 0x7e800000u, check))) return err;
     int w = (int)ref->width, h = (int)ref->height;
     if ((size_t)w > (SIZE_MAX - 65536) / 2560 ||
         (map && (size_t)w * h > (SIZE_MAX - (size_t)w * 2560 - 65536) / 8))
@@ -945,7 +972,7 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
             map[i] = TURBO_COLORMAP[0];
         return FMETRICS_OK;
     }
-    bool sdr = true; float y_shift = est_y_shift(ref, &sdr);
+    float y_shift = est_y_shift(ref);
     Scale scales[5] = {0}; size_t size = 0;
     setup_scales(scales, w, h, sdr, y_shift, map != NULL, NULL, &size);
     if (!workspace_reserve(ws, size)) return FMETRICS_ERR_OUT_OF_MEMORY;
@@ -955,7 +982,7 @@ static FmetricsErr compute(FmetricsWorkspace *ws, const FmetricsImg *ref,
     if (count) {
         Scale *s0 = &scales[0]; Plane *py = &s0->plane[1];
         int nw = s0->next ? s0->next->w : 0;
-        bool ds16 = s0->next && s0->next->row_fp16;
+        bool ds16 = py->fp16;
         for (int y = 0; y < h; y += 2) {
             int two = y + 1 < h, y1 = y + two;
             for (int img = 0; img < 2; img++) {

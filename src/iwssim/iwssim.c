@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if FM_NEON && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #define IW_FP16 1
 #define IW_VW 8
 #define IWSSIM_TILE_W 192
@@ -1385,10 +1385,10 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
         for (int k = 0; k < 4; k++, p += st) v[c][k] = p;
 #if IW_FP16
     float ev[12] = {0}, mp10[56] = {0}, m_max = 0, e_max = 0;
+    float v_sc = fmaxf(1.f / 2048, (float)sqrt(fmax(0, cov[4][4])));
     compute_ev_mp(cov, nf, ev, mp10);
     f16 kf[8] = {0}, mph[56], eh[16] = {0};
     for (int i = 0; i < 6; i++) kf[i] = (f16)kernel[i];
-    float v_sc = fmaxf(1e-6f, (float)sqrt(fmax(0, cov[4][4])));
     bool ss_dir = v_sc >= 2 && v_sc <= 32;
     float v_eff = ss_dir ? 16 : v_sc, vs2 = v_eff * v_eff;
     inv_vs = 16 / v_eff;
@@ -1539,6 +1539,17 @@ static bool score_scale_iw(const Pyr *ref_pyr, const Pyr *dis_pyr, int s,
 }
 
 #if IW_FP16 || FM_X86
+#if FM_X86
+static inline fm_vi iw_luma(fm_vi r, fm_vi g, fm_vi b) {
+    fm_vi rg = FM_ISET(19595 | (19235 << 16));
+    fm_vi bg = FM_ISET(7471 | (19235 << 16));
+#define LUMA(U) FM_OP(srli_epi32)(FM_IADD(FM_ISET(256), FM_IADD( \
+    FM_OP(madd_epi16)(FM_OP(U)(r, g), rg), \
+    FM_OP(madd_epi16)(FM_OP(U)(b, g), bg))), 9)
+    return FM_OP(packs_epi32)(LUMA(unpacklo_epi16), LUMA(unpackhi_epi16));
+#undef LUMA
+}
+#endif
 static bool iw_luma_row_s16(const FmetricsImg *img, size_t y,
                             int16_t *restrict dst) {
     size_t w = img->width, x = 0;
@@ -1595,33 +1606,25 @@ static bool iw_luma_row_s16(const FmetricsImg *img, size_t y,
 #elif FM_AVX2
     __m128i sh = _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1,
                                -1);
-    __m256i kr = _mm256_set1_epi16(19595), kg = _mm256_set1_epi16((short)38470);
-    __m256i kb = _mm256_set1_epi16(7471), v1 = _mm256_set1_epi16(1);
 #define LD4(o) _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + (o))), sh)
-#define MC(v, k) _mm256_mulhi_epu16(_mm256_slli_epi16(_mm256_cvtepu8_epi16(v), \
-                                                      7), (k))
+#define MC(v) _mm256_cvtepu8_epi16(v)
     for (; x + 18 <= w; x += 16) {
         const uint8_t *p = row + x * 3;
         if (y + 4 < img->height) __builtin_prefetch(p + 4 * img->stride, 0, 1);
         __m128i a = LD4(0), b = LD4(12), c = LD4(24), d = LD4(36);
         __m128i rg0 = _mm_unpacklo_epi32(a, b), rg1 = _mm_unpacklo_epi32(c, d);
-        I16_ST(dst + x, I16_ADD(
-            I16_ADD(MC(_mm_unpacklo_epi64(rg0, rg1), kr),
-                    MC(_mm_unpackhi_epi64(rg0, rg1), kg)),
-            I16_ADD(MC(_mm_unpacklo_epi64(_mm_unpackhi_epi32(a, b),
-                                          _mm_unpackhi_epi32(c, d)), kb), v1)));
+        I16_ST(dst + x, iw_luma(MC(_mm_unpacklo_epi64(rg0, rg1)),
+            MC(_mm_unpackhi_epi64(rg0, rg1)), MC(_mm_unpacklo_epi64(
+                _mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d)))));
     }
 #undef MC
 #undef LD4
 #else
-    __m128i kr = _mm_set1_epi16(19595), kg = _mm_set1_epi16((short)38470);
-    __m128i kb = _mm_set1_epi16(7471), v1 = _mm_set1_epi16(1);
-#define M8(o, k) _mm_mulhi_epu16(_mm_slli_epi16(_mm_setr_epi16( \
-    p[o], p[o+3], p[o+6], p[o+9], p[o+12], p[o+15], p[o+18], p[o+21]), 7), (k))
+#define M8(o) _mm_setr_epi16(p[o], p[o+3], p[o+6], p[o+9], p[o+12], p[o+15], \
+                            p[o+18], p[o+21])
     for (; x + 8 <= w; x += 8) {
         const uint8_t *p = row + x * 3;
-        I16_ST(dst + x, I16_ADD(I16_ADD(M8(0, kr), M8(1, kg)),
-                                I16_ADD(M8(2, kb), v1)));
+        I16_ST(dst + x, iw_luma(M8(0), M8(1), M8(2)));
     }
 #undef M8
 #endif

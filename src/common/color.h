@@ -8,7 +8,8 @@
 #include <stdint.h>
 #include <string.h>
 #include "simd_x86.h"
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#define FM_NEON 1
 #include <arm_neon.h>
 
 static inline float32x4x3_t fmetrics_load4(const uint8_t *p) {
@@ -17,6 +18,8 @@ static inline float32x4x3_t fmetrics_load4(const uint8_t *p) {
     memcpy(rgb, p, sizeof(rgb));
     return vld3q_f32(rgb);
 }
+#else
+#define FM_NEON 0
 #endif
 
 static inline bool fmetrics_finite(double v) {
@@ -45,7 +48,8 @@ static inline FmetricsErr fmetrics_rgb_layout(const FmetricsImg *img) {
 }
 
 static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
-                                                   uint32_t limit) {
+                                                  uint32_t limit,
+                                                  bool *sdr) {
     FmetricsErr err = fmetrics_rgb_layout(img);
     if (err || !fmetrics_is_linear(img)) return err;
     for (uint32_t y = 0; y < img->height; y++) {
@@ -53,24 +57,29 @@ static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
             (size_t)y * img->stride;
         const size_t n = (size_t)img->width * 3;
         size_t x = 0;
-#if defined(__ARM_NEON)
-        uint32x4_t acc[4] = {0};
+#if FM_NEON
+        uint32x4_t acc[4] = {0}, raw = {0};
         for (; x + 16 <= n; x += 16) for (int k = 0; k < 4; k++) {
             uint8x16_t v = vld1q_u8(row + x * 4 + k * 16);
-            acc[k] = vmaxq_u32(acc[k], vshlq_n_u32(vreinterpretq_u32_u8(v), 1));
+            uint32x4_t u = vreinterpretq_u32_u8(v);
+            if (sdr) raw = vmaxq_u32(raw, u);
+            acc[k] = vmaxq_u32(acc[k], vshlq_n_u32(u, 1));
         }
         uint32x4_t peak = vmaxq_u32(vmaxq_u32(acc[0], acc[1]),
                                     vmaxq_u32(acc[2], acc[3]));
         for (; x + 4 <= n; x += 4) {
             uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(row + x * 4));
+            if (sdr) raw = vmaxq_u32(raw, v);
             peak = vmaxq_u32(peak, vshlq_n_u32(v, 1));
         }
+        if (sdr && vmaxvq_u32(raw) > 0x3f800000u) *sdr = false;
         if ((vmaxvq_u32(peak) >> 1) >= limit)
             return FMETRICS_ERR_INVALID_ARGUMENT;
 #endif
         for (; x < n; x++) {
             uint32_t bits;
             memcpy(&bits, row + x * sizeof(float), sizeof(bits));
+            if (sdr && bits > 0x3f800000u) *sdr = false;
             if ((bits & 0x7fffffffu) >= limit)
                 return FMETRICS_ERR_INVALID_ARGUMENT;
         }
@@ -79,11 +88,11 @@ static inline FmetricsErr fmetrics_validate_limit(const FmetricsImg *img,
 }
 
 static inline FmetricsErr fmetrics_validate_rgb(const FmetricsImg *img) {
-    return fmetrics_validate_limit(img, 0x7f800000u);
+    return fmetrics_validate_limit(img, 0x7f800000u, NULL);
 }
 
 static inline FmetricsErr fmetrics_validate_rgb_sum4(const FmetricsImg *img) {
-    return fmetrics_validate_limit(img, 0x7e800000u);
+    return fmetrics_validate_limit(img, 0x7e800000u, NULL);
 }
 
 static inline bool fmetrics_same_pixels(const FmetricsImg *a,
@@ -137,7 +146,7 @@ static inline float fmetrics_pq_luma(const FmetricsImg *img,
                       (1.0 + 2392.0 / 128.0 * p), 2523.0 / 32.0);
 }
 
-#if defined(__ARM_NEON)
+#if FM_NEON
 static inline float32x4_t fmetrics_pow4_pos(const float32x4_t x,
                                             const float p)
 {
@@ -181,25 +190,24 @@ static inline void fmetrics_luma_row(const FmetricsImg *const img,
             const float kr = 0.299f * scale, kg = 0.587f * scale;
             const float kb = 0.114f * scale;
 #if FM_AVX2
-            const __m256i srg = _mm256_setr_epi8(
-                0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1,
-                0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1);
-            const __m256i sb = _mm256_setr_epi8(
-                2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1,
-                2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1);
-            const __m256i wrg = _mm256_set1_epi32(9798 | (19235 << 16));
-            const __m256i wb = _mm256_set1_epi32(3735);
+            const __m256i sh = _mm256_setr_epi8(
+                0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11,
+                0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+            const __m256i w8 = _mm256_set1_epi32(0x09070503);
+            const __m256i w16 = _mm256_set1_epi32(3266 | (415 << 16));
             const fm_vf vsc = FM_SET(scale * (1.0f / 32768.0f));
+#if defined(__clang__)
+#pragma clang loop unroll_count(8)
+#endif
             for (; x + 10 <= w; x += 8) {
                 __m128i lo = _mm_loadu_si128((const __m128i *)(row + x * 3));
                 __m128i hi = _mm_loadu_si128(
                     (const __m128i *)(row + x * 3 + 12));
                 __m256i v = _mm256_inserti128_si256(
                     _mm256_castsi128_si256(lo), hi, 1);
-                __m256i y0 = _mm256_madd_epi16(
-                    _mm256_shuffle_epi8(v, srg), wrg);
-                __m256i y1 = _mm256_madd_epi16(_mm256_shuffle_epi8(v, sb), wb);
-                FM_ST(dst + x, FM_MUL(FM_CVT_IF(FM_IADD(y0, y1)), vsc));
+                v = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh), w8);
+                v = _mm256_madd_epi16(v, w16);
+                FM_ST(dst + x, FM_MUL(FM_CVT_IF(v), vsc));
             }
 #endif
             for (; x < w; x++) dst[x] = kr * row[x * 3] +
@@ -209,7 +217,7 @@ static inline void fmetrics_luma_row(const FmetricsImg *const img,
         return;
     }
     const float hscale = 255.0f * scale;
-#if defined(__ARM_NEON)
+#if FM_NEON
     if (fmetrics_is_linear(img)) {
         for (; x + 4 <= w; x += 4) {
             const float32x4x3_t c = fmetrics_load4(row + x * 12);

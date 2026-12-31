@@ -16,6 +16,7 @@ const std = @import("std");
 const c = @import("c");
 const fmetrics = @import("fmetrics");
 const imgio = @import("simpleimgio");
+const Rgb8Converter = @import("yuv_rgb.zig");
 
 const print = std.debug.print;
 
@@ -346,8 +347,7 @@ const VideoWorker = struct {
     dis_rgb: []u8,
     butteraugli_options: fmetrics.ButteraugliOptions,
     workspace: fmetrics.Workspace,
-    converter: imgio.YuvRgbConverter,
-    linear: []f32,
+    converter: Rgb8Converter,
     err: ?anyerror = null,
 
     fn init(
@@ -358,16 +358,15 @@ const VideoWorker = struct {
         width: usize,
         height: usize,
         butteraugli_options: fmetrics.ButteraugliOptions,
+        transfer: *const Rgb8Converter.Transfer,
     ) !VideoWorker {
         const pixels = try std.math.mul(usize, width, height);
         const ref_rgb = try allocator.alloc(u8, pixels * 3);
         errdefer allocator.free(ref_rgb);
         const dis_rgb = try allocator.alloc(u8, pixels * 3);
         errdefer allocator.free(dis_rgb);
-        var converter = try imgio.YuvRgbConverter.init(allocator, width, height);
-        errdefer converter.deinit();
-        const linear = try allocator.alloc(f32, pixels * 3);
-        errdefer allocator.free(linear);
+        var converter = try Rgb8Converter.init(allocator, width, height, transfer);
+        errdefer converter.deinit(allocator);
         var workspace = try fmetrics.Workspace.init();
         errdefer workspace.deinit();
         return .{
@@ -382,21 +381,19 @@ const VideoWorker = struct {
             .butteraugli_options = butteraugli_options,
             .workspace = workspace,
             .converter = converter,
-            .linear = linear,
         };
     }
 
     fn deinit(self: *VideoWorker) void {
         self.workspace.deinit();
-        self.converter.deinit();
-        self.allocator.free(self.linear);
+        self.converter.deinit(self.allocator);
         self.allocator.free(self.ref_rgb);
         self.allocator.free(self.dis_rgb);
     }
 
     fn processFrames(self: *VideoWorker, ref_frame: imgio.YuvFrame, dis_frame: imgio.YuvFrame) !void {
-        try yuv420ToRgb8Into(&self.converter, self.linear, self.ref_rgb, ref_frame);
-        try yuv420ToRgb8Into(&self.converter, self.linear, self.dis_rgb, dis_frame);
+        try self.converter.convert(ref_frame, self.ref_rgb);
+        try self.converter.convert(dis_frame, self.dis_rgb);
 
         const ref = try fmetricsImage(self.ref_rgb, self.width, self.height);
         const dis = try fmetricsImage(self.dis_rgb, self.width, self.height);
@@ -519,16 +516,6 @@ fn hasExtension(path: []const u8, ext: []const u8) bool {
     if (path.len < ext.len) return false;
     const tail = path[path.len - ext.len ..];
     return std.ascii.eqlIgnoreCase(tail, ext);
-}
-
-fn yuv420ToRgb8Into(converter: *imgio.YuvRgbConverter, linear: []f32, rgb: []u8, frame: imgio.YuvFrame) !void {
-    // Convert to sRGB8 after range expansion and chroma reconstruction.
-    // Linear RGB keeps the source bit depth until the final quantization.
-    try converter.convert(frame, linear);
-    for (linear, rgb) |v, *dst| {
-        const encoded = if (v <= 0.0031308) v * 12.92 else 1.055 * std.math.pow(f32, v, 1.0 / 2.4) - 0.055;
-        dst.* = @intFromFloat(@round(std.math.clamp(encoded, 0, 1) * 255));
-    }
 }
 
 pub fn toRGB8(allocator: std.mem.Allocator, img: imgio.Image) ![]u8 {
@@ -1158,6 +1145,7 @@ pub fn main(init: std.process.Init) !void {
         result = cvvdp_result.jod;
         cvvdp_quality = cvvdp_result.quality;
     } else {
+        const transfer = Rgb8Converter.Transfer.init(ref_dec.header.height);
         const parallelism = workerCount(threads);
         var score_sink = ScoreSink{ .io = io };
         defer score_sink.deinit(allocator);
@@ -1171,6 +1159,7 @@ pub fn main(init: std.process.Init) !void {
                 ref_dec.header.width,
                 ref_dec.header.height,
                 butteraugli_options,
+                &transfer,
             );
             defer worker.deinit();
 
@@ -1223,6 +1212,7 @@ pub fn main(init: std.process.Init) !void {
                     ref_dec.header.width,
                     ref_dec.header.height,
                     butteraugli_options,
+                    &transfer,
                 );
 
             const spawned_count = parallelism;

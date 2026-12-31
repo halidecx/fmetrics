@@ -181,4 +181,15 @@ pub fn build(b: *std.Build) void {
     bin.root_module.linkLibrary(lib);
     bin.root_module.linkLibrary(spng);
     b.installArtifact(bin);
+
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/yuv_rgb.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "simpleimgio", .module = simpleimgio }},
+        }),
+        .use_llvm = true,
+    });
+    b.step("test", "Test Y4M color conversion").dependOn(&b.addRunArtifact(tests).step);
 }
